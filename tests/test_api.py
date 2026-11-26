@@ -3,6 +3,9 @@ import hashlib
 import sys
 import tempfile
 import time
+import subprocess
+import zipfile
+from io import BytesIO
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -12,6 +15,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from bcs.api import create_app, _git_manager_from_environment, _qa_profiles_from_environment
+from bcs.git_worktrees import GitWorktreeManager
 from bcs.approvals import ActorType
 from bcs.orchestrator import WorkerResult, WorkerResultStatus
 from bcs.auth import Principal, TokenAuthenticator
@@ -60,6 +64,40 @@ class BCSAPITests(unittest.TestCase):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
+
+    def test_generated_projects_are_listed_and_downloadable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            repo = base / "repo"
+            repo.mkdir()
+            def git(*args):
+                return subprocess.run(
+                    ["git", *args], cwd=repo, check=True,
+                    capture_output=True, text=True,
+                )
+            git("init", "-b", "development")
+            git("config", "user.name", "BCS tests")
+            git("config", "user.email", "bcs-tests@example.invalid")
+            (repo / "README.md").write_text("base\\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-m", "initial")
+            manager = GitWorktreeManager(
+                repository_root=repo, worktree_root=base / "worktrees",
+            )
+            workspace = manager.workspace_for_group("dashboard-project")
+            (workspace.root / "app.py").write_text("print('hello')\\n", encoding="utf-8")
+            self.client.app.state.bcs_git_manager = manager
+            headers = {"Authorization": f"Bearer {self.human_token}"}
+            listing = self.client.get("/v1/projects", headers=headers)
+            self.assertEqual(listing.status_code, 200)
+            self.assertEqual(listing.json()["projects"][0]["project_id"], "dashboard-project")
+            archive = self.client.get(
+                "/v1/projects/dashboard-project/download", headers=headers,
+            )
+            self.assertEqual(archive.status_code, 200)
+            with zipfile.ZipFile(BytesIO(archive.content)) as bundle:
+                self.assertEqual(bundle.read("app.py"), b"print('hello')\\n")
+                self.assertNotIn(".git/config", bundle.namelist())
 
     def test_human_can_create_task_but_worker_cannot(self):
         created = self.client.post(
