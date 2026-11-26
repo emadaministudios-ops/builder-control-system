@@ -430,8 +430,16 @@ def create_app(
             "service": "bcs-api",
             "project_workspaces": "ready" if active_git_manager is not None else "disabled",
             "registered_workers": len(registered_workers),
-            "model_providers": len(active_runtime.providers.provider_ids()),
-            "build_execution": "ready" if execution_handler is not None else "disabled",
+            "model_provider_count": len(active_runtime.providers.provider_ids()),
+            "model_provider_ids": list(active_runtime.providers.provider_ids()),
+            "build_execution": (
+                "ready" if execution_handler is not None and registered_workers else "disabled"
+            ),
+            "executable_qa": (
+                "configuration_present_runner_unverified"
+                if os.environ.get("BCS_QA_DOCKER_IMAGE", "").strip()
+                else "not_configured"
+            ),
         }
 
     @app.get("/v1/projects")
