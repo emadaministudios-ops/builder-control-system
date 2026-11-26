@@ -20,9 +20,9 @@
     clearNotice();
     const results = await Promise.allSettled([
       api("/v1/tasks"),api("/v1/execution-jobs"),api("/v1/approvals"),
-      api("/v1/integrations"),api("/v1/integration-promotions")
+      api("/v1/integrations"),api("/v1/integration-promotions"),api("/v1/projects")
     ]);
-    const [tasks,jobs,approvals,integrations,promotions]=results;
+    const [tasks,jobs,approvals,integrations,promotions,projects]=results;
     const failed=results.filter(r=>r.status==="rejected");
     if(failed.length) notice(failed.map(r=>r.reason.message).join(" · "),true);
     const t=tasks.status==="fulfilled"?tasks.value.tasks||[]:[];
@@ -38,6 +38,9 @@
     $("approvals-list").innerHTML=a.length?a.map(x=>'<article class="item"><div class="item-main"><div class="item-title">'+esc(x.capability)+' · '+esc(x.request_id)+'</div><div class="item-meta">Task: '+esc(x.task_id)+' · Worker: '+esc(x.worker_id)+'<br>Created: '+esc(date(x.created_at))+' · Expires: '+esc(date(x.expires_at))+(x.reason?'<br>'+esc(x.reason):"")+'</div></div><div class="item-actions"><span class="status '+statusClass(x.status)+'">'+esc(x.status)+'</span>'+(x.status==="pending"?'<button class="button primary" data-approval="'+esc(x.request_id)+'" data-decision="true">Approve</button><button class="button" data-approval="'+esc(x.request_id)+'" data-decision="false">Reject</button>':"")+'</div></article>').join(""):'<p class="empty">No approval requests.</p>';
     $("integrations-list").innerHTML=i.length?i.map(x=>'<article class="item"><div class="item-main"><div class="item-title">'+esc(x.integration_id)+' · '+esc(x.branch||"integration branch")+'</div><div class="item-meta">Commit: '+esc(x.commit_sha||"—")+'<br>Workspace groups: '+esc((x.included_groups||[]).join(", "))+'<br>'+esc(x.reason||"")+'</div></div><div class="item-actions"><span class="status '+statusClass(x.status)+'">'+esc(x.status)+'</span>'+(x.status==="awaiting_qa"?'<button class="button" data-qa="'+esc(x.integration_id)+'">Run QA…</button><button class="button" data-promote="'+esc(x.integration_id)+'">Request promotion</button>':"")+'</div></article>').join(""):'<p class="empty">No integration branches yet.</p>';
     $("promotions-list").innerHTML=p.length?p.map(x=>'<article class="item"><div class="item-main"><div class="item-title">'+esc(x.request_id)+' · '+esc(x.integration_id)+'</div><div class="item-meta">Commit: '+esc(x.commit_sha)+' · Target: '+esc(x.target_branch)+'<br>QA run: '+esc(x.qa_run_id)+' · Approver: '+esc(x.promoted_by||"Pending")+'</div></div><div class="item-actions"><span class="status '+statusClass(x.status)+'">'+esc(x.status)+'</span>'+(x.status==="pending"?'<button class="button primary" data-execute-promotion="'+esc(x.request_id)+'">Execute approved promotion</button>':"")+'</div></article>').join(""):'<p class="empty">No promotion requests yet.</p>';
+    const pr=projects.status==="fulfilled"?projects.value.projects||[]:[];
+    if(projects.status==="rejected") notice(projects.reason.message,true);
+    $("projects-list").innerHTML=pr.length?pr.map(x=>'<article class="item"><div class="item-main"><div class="item-title">'+esc(x.project_id)+'</div><div class="item-meta">Branch: '+esc(x.branch)+' · Base: '+esc(x.base_ref)+'<br>Status: '+esc(x.status)+' · Changed files: '+esc((x.changed_files||[]).length)+'</div></div><div class="item-actions"><span class="status '+statusClass(x.status)+'">'+esc(x.status)+'</span><button class="button primary" data-download-project="'+esc(x.project_id)+'">Download ZIP</button></div></article>').join(""):'<p class="empty">No generated projects yet. Completed build work will appear here.</p>';
     $("last-updated").textContent="Updated "+new Date().toLocaleTimeString();
   }
   $("connect-form").addEventListener("submit",async e=>{e.preventDefault();state.base=$("api-url").value.trim()||location.origin;state.token=$("api-token").value.trim();try{await api("/health");state.connected=true;$("connection-panel").classList.add("hidden");notice("Connected. Live BCS workspace data loaded.");await refresh();}catch(err){state.connected=false;notice(err.message,true);}});
@@ -48,6 +51,11 @@
     if(b.dataset.qa){const profile=prompt("Enter the server-configured QA profile ID:");if(!profile)return;const result=await api("/v1/integrations/"+encodeURIComponent(b.dataset.qa)+"/qa",{method:"POST",body:JSON.stringify({profile_id:profile})});notice("QA queued. Job: "+result.job.job_id);await refresh();}
     if(b.dataset.promote){const result=await api("/v1/integrations/"+encodeURIComponent(b.dataset.promote)+"/promotion-requests",{method:"POST"});notice("Promotion approval request created: "+result.approval.request_id);await refresh();}
     if(b.dataset.executePromotion){if(!confirm("Execute this already-approved fast-forward to development? main will not be changed."))return;await api("/v1/integration-promotions/"+encodeURIComponent(b.dataset.executePromotion)+"/execute",{method:"POST"});notice("Development promotion completed.");await refresh();}
+    if(b.dataset.downloadProject){
+      const response=await fetch(state.base.replace(/\/$/,"")+"/v1/projects/"+encodeURIComponent(b.dataset.downloadProject)+"/download",{headers:{"Authorization":"Bearer "+state.token}});
+      if(!response.ok){const data=await response.json().catch(()=>({}));throw new Error(data.detail||("Download failed ("+response.status+")"));}
+      const blob=await response.blob();const url=URL.createObjectURL(blob);const link=document.createElement("a");link.href=url;link.download=b.dataset.downloadProject.replace(/[^a-zA-Z0-9_-]+/g,"-")+".zip";document.body.appendChild(link);link.click();link.remove();URL.revokeObjectURL(url);notice("Project ZIP download started.");
+    }
   }catch(err){notice(err.message,true);}});
   $("api-url").value=location.origin;
   refresh();
