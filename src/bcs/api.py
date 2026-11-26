@@ -597,9 +597,15 @@ def create_app(
                 [record.task.task_id for record in records], principal.actor_id
             )
         except ProviderError as exc:
+            provider_message = str(exc)
+            if "No model provider has been configured" in provider_message:
+                provider_message = (
+                    "No model provider is available. Configure server-side provider credentials "
+                    "and a valid provider model in Railway Variables, then retry."
+                )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"BCS model provider request failed: {str(exc)}",
+                detail=f"BCS model provider request failed: {provider_message}",
             ) from exc
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(
