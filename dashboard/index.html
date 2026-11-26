@@ -39,6 +39,11 @@
         <article class="stat panel"><span>Pending approvals</span><strong id="stat-approvals">—</strong><small>Human decisions required</small></article>
         <article class="stat panel"><span>Integrations</span><strong id="stat-integrations">—</strong><small>Awaiting QA / reviewed</small></article>
       </section>
+      <section id="ask" class="panel build-panel">
+        <div class="section-heading"><div><span class="eyebrow">BCS · GENERAL ASSISTANT</span><h2>Ask BCS</h2><p>Ask questions, get explanations, or request current information. This does not start a software build.</p></div></div>
+        <form id="chat-form"><label for="chat-message">Your question</label><textarea id="chat-message" rows="3" maxlength="12000" placeholder="For example: What time is it in South Africa?"></textarea><div class="form-footer"><span>Quick questions use the chat model directly, without the specialist planning stage.</span><button class="button primary" type="submit" id="chat-submit">Ask BCS</button></div></form>
+        <div id="chat-result" class="result hidden" aria-live="polite"></div>
+      </section>
       <section id="build" class="panel build-panel">
         <div class="section-heading"><div><span class="eyebrow">BRAIN · BUILD ORCHESTRATION</span><h2>What should BCS build?</h2><p>Describe the outcome in plain language. BRAIN will plan specialist work and queue execution.</p></div><span class="pill">No BCS coins or tiers</span></div>
         <form id="build-form"><label for="objective">Your instruction</label><textarea id="objective" rows="5" maxlength="20000" placeholder="Describe the app, feature, repair or complex task. Include constraints and what done looks like…" required></textarea><label for="criteria">Acceptance criteria <small>(optional · one per line)</small></label><textarea id="criteria" rows="2" placeholder="What must be true when the work is complete?"></textarea><div class="form-footer"><span>Specialists work in separate persistent development worktrees. QA performs multi-pass source review; executable sandbox tests are not yet connected.</span><button class="button primary" type="submit" id="build-submit">✳ Plan & start build</button></div></form>
