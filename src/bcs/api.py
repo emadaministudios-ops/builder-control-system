@@ -9,7 +9,9 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from enum import Enum
+from io import BytesIO
 import os
+import zipfile
 import json
 import re
 import subprocess
@@ -17,7 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -450,6 +452,46 @@ def create_app(
                 "changed_files": list(changed),
             })
         return {"projects": projects}
+
+    @app.get("/v1/projects/{project_id}/download")
+    def download_project(project_id: str, principal: Principal = Depends(require_principal)):
+        """Download a manager-owned project checkout as a bounded ZIP archive."""
+        require_scope(principal, "tasks:read")
+        manager = app.state.bcs_git_manager
+        if manager is None:
+            raise HTTPException(status_code=503, detail="Persistent project workspaces are not configured.")
+        try:
+            record = manager.record_for_group(project_id)
+        except (KeyError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=404, detail="Project workspace not found.") from exc
+        archive = BytesIO()
+        total_bytes = 0
+        file_count = 0
+        try:
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                for path in record.path.rglob("*"):
+                    if ".git" in path.relative_to(record.path).parts or path.is_symlink() or not path.is_file():
+                        continue
+                    size = path.stat().st_size
+                    total_bytes += size
+                    file_count += 1
+                    if total_bytes > 50 * 1024 * 1024 or file_count > 5000:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Project archive exceeds the 50 MB or 5,000-file download limit.",
+                        )
+                    bundle.write(path, arcname=path.relative_to(record.path).as_posix())
+        except HTTPException:
+            raise
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Project archive could not be created.") from exc
+        archive.seek(0)
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "-", project_id)[:80] or "project"
+        return StreamingResponse(
+            iter([archive.getvalue()]),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}.zip"'},
+        )
 
     @app.get("/v1/tasks")
     def list_tasks(principal: Principal = Depends(require_principal)):
