@@ -65,6 +65,19 @@ class BCSAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
 
+    def test_human_can_ask_general_question_without_build_planning(self):
+        self.runtime.providers.complete = lambda messages, **kwargs: ProviderResponse(
+            "fake", "fake-model", "It is currently 10:30 PM in South Africa."
+        )
+        response = self.client.post(
+            "/v1/chat",
+            headers={"Authorization": f"Bearer {self.human_token}"},
+            json={"message": "What time is it in South Africa?"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("10:30 PM", response.json()["reply"])
+        self.assertEqual(response.json()["provider"], "fake")
+
     def test_generated_projects_are_listed_and_downloadable(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
