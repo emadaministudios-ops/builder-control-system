@@ -7,6 +7,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from enum import Enum
 from io import BytesIO
@@ -100,6 +101,11 @@ class PlanCreateInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     objective: str = Field(min_length=1, max_length=20_000)
     acceptance_criteria: list[str] = Field(default_factory=list, max_length=50)
+
+
+class ChatInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=12_000)
 
 
 
@@ -578,6 +584,45 @@ def create_app(
                 ],
             },
             "tasks": [_task_view(record) for record in records],
+        }
+
+    @app.post("/v1/chat")
+    def chat_with_bcs(
+        payload: ChatInput,
+        principal: Principal = Depends(require_principal),
+    ):
+        """Answer ordinary questions without sending them through the software build planner."""
+        require_scope(principal, "tasks:create")
+        if principal.actor_type.value != "human":
+            raise HTTPException(status_code=403, detail="Only an authenticated human may use BCS chat.")
+        local_now = datetime.now(ZoneInfo("Africa/Johannesburg"))
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are BCS, a concise general-purpose assistant and software-building partner. "
+                    "Answer ordinary questions directly. Do not create a software build plan unless "
+                    "the user explicitly asks to build, change, or execute software. "
+                    f"The current date and time in South Africa is {local_now.isoformat()}. "
+                    "Use that timestamp for questions about the current time or date."
+                ),
+            },
+            {"role": "user", "content": payload.message.strip()},
+        ]
+        try:
+            answer = active_runtime.providers.complete(
+                messages, temperature=0.2, max_tokens=700,
+            )
+        except ProviderError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"BCS chat model request failed: {str(exc)[:500]}",
+            ) from exc
+        return {
+            "reply": answer.content.strip(),
+            "provider": answer.provider_id,
+            "model": answer.model,
+            "answered_at": local_now.isoformat(),
         }
 
     @app.post("/v1/builds", status_code=status.HTTP_202_ACCEPTED)
