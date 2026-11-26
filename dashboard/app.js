@@ -44,6 +44,20 @@
     $("last-updated").textContent="Updated "+new Date().toLocaleTimeString();
   }
   $("connect-form").addEventListener("submit",async e=>{e.preventDefault();state.base=$("api-url").value.trim()||location.origin;state.token=$("api-token").value.trim();try{await api("/health");state.connected=true;$("connection-panel").classList.add("hidden");notice("Connected. Live BCS workspace data loaded.");await refresh();}catch(err){state.connected=false;notice(err.message,true);}});
+  $("chat-form").addEventListener("submit",async e=>{
+    e.preventDefault();
+    if(!state.connected)return notice("Connect to the BCS API first.",true);
+    const message=$("chat-message").value.trim();
+    if(!message)return;
+    const btn=$("chat-submit");btn.disabled=true;btn.textContent="Thinking…";
+    try{
+      const data=await api("/v1/chat",{method:"POST",body:JSON.stringify({message})});
+      $("chat-result").textContent=data.reply||"BCS returned an empty response.";
+      $("chat-result").classList.remove("hidden");
+      $("chat-message").value="";
+    }catch(err){notice(err.message,true);}
+    finally{btn.disabled=false;btn.textContent="Ask BCS";}
+  });
   $("refresh").addEventListener("click",()=>refresh().catch(e=>notice(e.message,true)));
   $("build-form").addEventListener("submit",async e=>{e.preventDefault();if(!state.connected)return notice("Connect to the BCS API first.",true);const btn=$("build-submit");btn.disabled=true;btn.textContent="BRAIN is planning…";try{const criteria=$("criteria").value.split("\n").map(x=>x.trim()).filter(Boolean);const data=await api("/v1/builds",{method:"POST",body:JSON.stringify({objective:$("objective").value.trim(),acceptance_criteria:criteria})});const steps=data.plan?.steps||[];$("build-result").innerHTML='<strong>Build accepted and queued.</strong><br>Job: '+esc(data.job?.job_id)+'<br>'+steps.length+' specialist steps planned: '+steps.map(s=>esc(s.role)).join(" → ")+'<br>Tasks: '+esc((data.task_ids||[]).join(", "))+'<br>Status: '+esc(data.status_url);$("build-result").classList.remove("hidden");$("objective").value="";$("criteria").value="";await refresh();}catch(err){notice(err.message,true);}finally{btn.disabled=false;btn.textContent="✳ Plan & start build";}});
   document.addEventListener("click",async e=>{const b=e.target.closest("button");if(!b)return;try{
