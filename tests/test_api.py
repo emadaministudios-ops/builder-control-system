@@ -259,6 +259,20 @@ class BCSAPITests(unittest.TestCase):
             self.assertEqual(hidden.status_code, 404)
 
 
+    def test_build_exposes_bounded_planning_diagnostic(self):
+        def fail_planning(objective, criteria):
+            raise ValueError("Planner response was not valid JSON.")
+
+        self.runtime.plan_and_create_tasks = fail_planning
+        response = self.client.post(
+            "/v1/builds",
+            headers={"Authorization": f"Bearer {self.human_token}"},
+            json={"objective": "Build a small app."},
+        )
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("Planner response was not valid JSON.", response.json()["detail"])
+        self.assertNotIn("Traceback", response.json()["detail"])
+
     def test_build_reports_missing_model_provider_as_service_unavailable(self):
         response = self.client.post(
             "/v1/builds",
