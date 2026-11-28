@@ -661,9 +661,12 @@ def create_app(
                 detail=f"BCS model provider request failed: {provider_message}",
             ) from exc
         except (ValueError, RuntimeError) as exc:
+            # Return a bounded, actionable reason to the authenticated operator.
+            # Do not include tracebacks, request headers, or provider credentials.
+            reason = str(exc).strip()[:300] or "No additional diagnostic was provided."
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="BCS could not plan or enqueue this build.",
+                detail=f"BCS could not plan or enqueue this build ({type(exc).__name__}): {reason}",
             ) from exc
         return {
             "plan": {
