@@ -1,0 +1,27 @@
+BRAIN COMPONENT NOTES
+=====================
+
+Core flow:
+Planner -> specialist agents in parallel -> Critic -> Synthesizer.
+The shared memory design uses a blackboard of notes and per-session chat history.
+Default runtime state filename: brain_state.json (configured by BRAIN_STATE).
+
+Files:
+- brain.py: BRAIN API and multi-agent core.
+- approval_agent.py: separate approval policy and tool execution gate.
+
+BRAIN backend selection:
+- local: built-in rule-based fallback.
+- anthropic: Anthropic API backend.
+- openai: OpenAI-compatible endpoint, including self-hosted endpoints.
+
+Run command documented in brain.py:
+uvicorn brain:app --host 0.0.0.0 --port 8000
+
+Approval modes:
+- auto: execute actions immediately.
+- manual: ask for approval for each action.
+- reviewed: reviewer assesses risk; critical actions still require confirmation.
+
+Preservation rule:
+Do not merge these two components or silently change their implementation.
