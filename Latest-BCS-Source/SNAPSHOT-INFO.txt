@@ -1,0 +1,15 @@
+LATEST BCS SOURCE SNAPSHOT
+Snapshot source branch: development
+Snapshot source commit: 652c4f1dad2403d070d07d420637e79607fcf3cb
+Snapshot date: 2026-12-01
+Files archived: 71
+
+This directory is a point-in-time copy of the complete tracked file tree from the development branch at the source commit above. Files retain their original relative paths beneath this directory. The original standalone BRAIN archive remains in ../Keep-Brain-Context/ and has not been modified.
+
+This is a source snapshot, not a claim that the project has passed tests or is production-ready. No runtime state, local machine configuration, API credentials, or untracked files are included. To reproduce the exact source revision, check out the source commit recorded above.
+
+Source branch URL:
+https://github.com/emadaministudios-ops/builder-control-system/tree/development
+
+Source commit URL:
+https://github.com/emadaministudios-ops/builder-control-system/commit/652c4f1dad2403d070d07d420637e79607fcf3cb
