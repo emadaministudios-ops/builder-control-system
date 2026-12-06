@@ -328,6 +328,12 @@ def create_app(
     active_authenticator = authenticator or TokenAuthenticator.from_environment()
     active_git_manager = git_manager if git_manager is not None else _git_manager_from_environment()
     registered_workers = _register_default_workers(active_runtime, active_git_manager)
+    if active_git_manager is not None:
+        active_runtime.orchestrator.recover_interrupted_tasks(
+            lambda task: active_git_manager.inspect_recovery_state(
+                task.workspace_group_id or task.task_id
+            )
+        )
     execution_handler = None
     if active_git_manager is not None:
         provider_available = bool(active_runtime.providers.provider_ids())
