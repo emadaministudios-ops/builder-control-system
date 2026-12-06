@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
+import ast
 import json
 import uuid
 
@@ -232,6 +233,31 @@ class QASupervisor:
                     )
                 project_files.append({"path": path, "content": read.content})
 
+            # Deterministic, non-executing Python syntax checks prevent the
+            # language model from inventing parser failures from valid source.
+            static_checks = []
+            for item in project_files:
+                if not item["path"].lower().endswith(".py"):
+                    continue
+                try:
+                    ast.parse(item["content"], filename=item["path"])
+                    static_checks.append({
+                        "check_id": "python-syntax",
+                        "path": item["path"],
+                        "status": "passed",
+                        "details": "Python AST parsing succeeded; this is not runtime or test evidence.",
+                    })
+                except SyntaxError as exc:
+                    static_checks.append({
+                        "check_id": "python-syntax",
+                        "path": item["path"],
+                        "status": "failed",
+                        "details": (
+                            f"SyntaxError at line {exc.lineno}, column {exc.offset}: "
+                            + str(exc.msg)[:300]
+                        ),
+                    })
+
             objective = {
                 "original_user_request_context": task.request_context[:12000],
                 "assigned_objective": task.objective,
@@ -253,6 +279,7 @@ class QASupervisor:
                 "requirements": [{"id": key, "criterion": value} for key, value in requirements],
                 "worker_summary": result.summary,
                 "changed_files": project_files,
+                "controller_static_checks": static_checks,
             }
             review_stage = "implementation critique"
             second = self._call(
@@ -263,7 +290,14 @@ class QASupervisor:
                 "\"expected\":\"...\",\"observed\":\"...\","
                 "\"suggestion\":\"...\",\"file_path\":null}],"
                 "\"recommended_specialist\":null}. Use only supplied changed file paths. "
-                "Identify concrete gaps and actionable fixes. Do not claim tests passed.",
+                "Identify concrete gaps and actionable fixes. You have not executed code. "
+                "Treat controller_static_checks as authoritative for Python syntax: never "
+                "report a syntax error for a file whose python-syntax check passed, and report "
+                "one only when that check failed. Do not report import errors, test failures, "
+                "or runtime behavior as facts without explicit execution output. Static inspection "
+                "may describe a potential defect, but label it as potential and cite the exact "
+                "inspected file and construct. Do not mistake valid inline comments or ordinary "
+                "Python syntax for errors. Do not claim tests passed.",
                 json.dumps(review_input, ensure_ascii=False),
                 validator=lambda value: self._findings(
                     value, {key for key, _ in requirements}, set(result.changed_files)
@@ -301,7 +335,9 @@ class QASupervisor:
                 "only clearly supported omissions. Return JSON only with summary, "
                 "findings, and optional recommended_specialist. If no actionable gap "
                 "remains, findings must be an empty list. Do not claim tests passed or "
-                "approve release.",
+                "approve release. For Python syntax claims, use controller_static_checks "
+                "and never contradict a passed parse. For import, test, or runtime failure claims, "
+                "require explicit execution output. Preserve uncertainty when evidence is absent.",
                 json.dumps(audit_input, ensure_ascii=False),
                 validator=lambda value: self._findings(
                     value, {key for key, _ in requirements}, set(result.changed_files)
