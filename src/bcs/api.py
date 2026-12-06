@@ -1120,6 +1120,40 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"job": _json_value(job), "status_url": f"/v1/execution-jobs/{job['job_id']}"}
 
+    @app.post("/v1/tasks/{task_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+    def retry_failed_task(
+        task_id: str,
+        principal: Principal = Depends(require_principal),
+    ):
+        """Retry one failed task through the durable execution queue."""
+        require_scope(principal, "tasks:execute")
+        if principal.actor_type.value != "human":
+            raise HTTPException(status_code=403, detail="Only an authenticated human may retry a task.")
+        try:
+            record = active_runtime.orchestrator.get_task(task_id)
+            if record is None:
+                raise KeyError(task_id)
+            dependencies = tuple(record.task.dependency_ids)
+            if any(
+                (dependency := active_runtime.orchestrator.get_task(item)) is None
+                or dependency.state.value != "completed"
+                for item in dependencies
+            ):
+                raise ValueError("A failed task can be retried only after all prerequisites are completed.")
+            retried = active_runtime.orchestrator.retry(task_id)
+            job = active_job_service.enqueue(
+                (*dependencies, task_id), principal.actor_id
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Task not found.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "task": _task_view(retried),
+            "job": _json_value(job),
+            "status_url": f"/v1/execution-jobs/{job['job_id']}",
+        }
+
     @app.get("/v1/execution-jobs")
     def list_execution_jobs(principal: Principal = Depends(require_principal)):
         require_scope(principal, "tasks:read")

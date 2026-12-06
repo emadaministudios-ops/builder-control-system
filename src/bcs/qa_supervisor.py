@@ -154,6 +154,26 @@ class QASupervisor:
             items.append((identifier, criterion))
         return tuple(items)
 
+    @staticmethod
+    def _is_deferred_execution_finding(item: dict) -> bool:
+        """Ignore findings that merely demand tests/runtime execution during source review.
+
+        Executable checks are controller-owned and run against the integrated commit.
+        A source reviewer cannot mark a task deficient solely because that later stage
+        has not run yet; it must identify a concrete source-level gap instead.
+        """
+        text = " ".join(
+            str(item.get(key, ""))
+            for key in ("issue", "expected", "observed", "suggestion")
+        ).casefold()
+        deferred_markers = (
+            "not executed", "not been executed", "has not executed",
+            "not run", "not been run", "has not run",
+            "not tested", "no execution evidence", "without execution evidence",
+            "test execution", "tests were not executed",
+        )
+        return any(marker in text for marker in deferred_markers)
+
     def _findings(self, value: dict, requirement_ids: set[str], changed_files: set[str]):
         required_fields = {"summary", "findings"}
         if not required_fields.issubset(value):
@@ -183,6 +203,8 @@ class QASupervisor:
             for key in ("issue", "expected", "observed", "suggestion"):
                 if not isinstance(item[key], str) or not item[key].strip():
                     raise ValueError("QA finding text fields must be non-empty.")
+            if self._is_deferred_execution_finding(item):
+                continue
             path = item.get("file_path")
             if path is not None and path not in changed_files:
                 raise ValueError("QA finding references a file outside the inspected change set.")
@@ -291,6 +313,8 @@ class QASupervisor:
                 "\"suggestion\":\"...\",\"file_path\":null}],"
                 "\"recommended_specialist\":null}. Use only supplied changed file paths. "
                 "Identify concrete gaps and actionable fixes. You have not executed code. "
+                "Do not create findings solely because automated tests or runtime checks have "
+                "not yet been executed; controller-owned executable QA runs after integration. "
                 "Treat controller_static_checks as authoritative for Python syntax: never "
                 "report a syntax error for a file whose python-syntax check passed, and report "
                 "one only when that check failed. Do not report import errors, test failures, "
@@ -337,7 +361,9 @@ class QASupervisor:
                 "remains, findings must be an empty list. Do not claim tests passed or "
                 "approve release. For Python syntax claims, use controller_static_checks "
                 "and never contradict a passed parse. For import, test, or runtime failure claims, "
-                "require explicit execution output. Preserve uncertainty when evidence is absent.",
+                "require explicit execution output. Preserve uncertainty when evidence is absent. "
+                "Do not create findings solely because automated tests or runtime checks have not "
+                "yet been executed; controller-owned executable QA runs after integration.",
                 json.dumps(audit_input, ensure_ascii=False),
                 validator=lambda value: self._findings(
                     value, {key for key, _ in requirements}, set(result.changed_files)

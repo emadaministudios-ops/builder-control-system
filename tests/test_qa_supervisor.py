@@ -118,6 +118,21 @@ class QASupervisorTests(unittest.TestCase):
         self.assertEqual(checks["src/invalid.py"]["status"], "failed")
         self.assertIn("SyntaxError at line", checks["src/invalid.py"]["details"])
 
+    def test_deferred_test_execution_does_not_create_source_repair(self):
+        finding = (
+            '[{"requirement_id":"R1","severity":"high",'
+            '"issue":"Test for CLI output not executed",'
+            '"expected":"The standard-library test should be executed.",'
+            '"observed":"The test file is present, but execution is deferred.",'
+            '"suggestion":"Run the test for CLI output.","file_path":null}]'
+        )
+        providers = FakeProviders(self.responses(finding))
+        supervisor = QASupervisor(providers=providers, gateway_factory=self.gateway)
+        review = supervisor.review(self.task, self.result)
+        self.assertEqual(review.status, ReviewStatus.READY_FOR_TESTS)
+        self.assertEqual(review.findings, ())
+        self.assertEqual(len(providers.calls), 3)
+
     def test_no_findings_means_ready_for_tests_not_passed(self):
         providers = FakeProviders(self.responses("[]"))
         supervisor = QASupervisor(providers=providers, gateway_factory=self.gateway)

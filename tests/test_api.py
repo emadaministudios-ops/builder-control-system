@@ -555,6 +555,64 @@ class BCSAPITests(unittest.TestCase):
             self.assertEqual(hidden.status_code, 404)
 
 
+    def test_human_can_retry_failed_task_through_durable_queue(self):
+        calls = {"count": 0}
+
+        def flaky_builder(task):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return WorkerResult(WorkerResultStatus.ERROR, "Temporary provider outage.")
+            return WorkerResult(
+                WorkerResultStatus.COMPLETED,
+                "Recovered and completed the task.",
+                changed_files=("recovered.py",),
+            )
+
+        self.runtime.orchestrator.register_worker(
+            worker_id="retry-builder", role="builder", handler=flaky_builder,
+        )
+        record = self.runtime.orchestrator.create_task(
+            task_id="retryable-task", objective="Create a recoverable module.",
+            acceptance_criteria=("The module is created.",),
+        )
+        first = self.runtime.orchestrator.dispatch(record.task.task_id)
+        self.assertEqual(first.state.value, "failed")
+
+        denied = self.client.post(
+            "/v1/tasks/retryable-task/retry",
+            headers={"Authorization": f"Bearer {self.worker_token}"},
+        )
+        self.assertEqual(denied.status_code, 403)
+
+        retried = self.client.post(
+            "/v1/tasks/retryable-task/retry",
+            headers={"Authorization": f"Bearer {self.human_token}"},
+        )
+        self.assertEqual(retried.status_code, 202)
+        self.assertEqual(retried.json()["task"]["state"], "queued")
+        job_id = retried.json()["job"]["job_id"]
+        deadline = time.monotonic() + 5
+        status_response = self.client.get(
+            f"/v1/execution-jobs/{job_id}",
+            headers={"Authorization": f"Bearer {self.human_token}"},
+        )
+        while (
+            status_response.status_code == 200
+            and status_response.json()["job"]["state"] in {"queued", "running"}
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+            status_response = self.client.get(
+                f"/v1/execution-jobs/{job_id}",
+                headers={"Authorization": f"Bearer {self.human_token}"},
+            )
+        self.assertEqual(status_response.status_code, 200)
+        self.assertEqual(status_response.json()["job"]["state"], "completed")
+        final = self.runtime.orchestrator.get_task("retryable-task")
+        self.assertEqual(final.state.value, "completed")
+        self.assertEqual(final.task.attempt, 2)
+        self.assertEqual(calls["count"], 2)
+
     def test_build_queues_planning_and_records_failure_in_job_history(self):
         def fail_planning(objective, criteria):
             raise ValueError("Planner response was not valid JSON.")
