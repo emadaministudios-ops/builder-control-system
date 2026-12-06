@@ -6,7 +6,7 @@ provide remote worker authentication.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 import threading
@@ -193,6 +193,47 @@ class Orchestrator:
             if worker_id in self._workers:
                 raise ValueError("Worker already registered")
             self._workers[worker_id] = (role, handler)
+
+    def recover_interrupted_tasks(self, workspace_inspector: Callable[[WorkerTask], str]) -> dict:
+        """Retry only interrupted tasks whose isolated workspace is provably untouched.
+
+        Missing workspaces and clean worktrees still at the configured base commit
+        are safe to retry. Modified, committed, unknown, or exhausted tasks remain
+        failed for human inspection; no files are reset or discarded.
+        """
+        if not callable(workspace_inspector):
+            raise TypeError("workspace_inspector must be callable")
+        recovered = []
+        preserved = []
+        with self._lock:
+            proposed = dict(self._tasks)
+            for task_id, record in tuple(proposed.items()):
+                if (
+                    record.state != TaskState.FAILED
+                    or record.result is None
+                    or "outcome is unknown after restart" not in record.result.summary
+                ):
+                    continue
+                if record.task.attempt >= self._max_attempts:
+                    preserved.append(task_id)
+                    continue
+                try:
+                    workspace_state = workspace_inspector(record.task)
+                except Exception:
+                    workspace_state = "unknown"
+                if workspace_state not in {"missing", "pristine"}:
+                    preserved.append(task_id)
+                    continue
+                now = datetime.now(timezone.utc)
+                retry_task = replace(record.task, attempt=record.task.attempt + 1)
+                proposed[task_id] = TaskRecord(
+                    retry_task, TaskState.QUEUED, None, None, record.created_at, now
+                )
+                recovered.append(task_id)
+            if recovered:
+                self._persist_state(proposed.values())
+                self._tasks = proposed
+        return {"requeued": tuple(recovered), "preserved_for_inspection": tuple(preserved)}
 
     def ingest_qa_report(self, report: QAReport) -> tuple[str, ...]:
         handoff = create_qa_handoff(report)
