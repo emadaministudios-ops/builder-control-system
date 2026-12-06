@@ -111,6 +111,30 @@ class ExecutionJobWorkflowTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_job_failure_keeps_actionable_reason_and_redacts_credentials(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "jobs.sqlite3")
+            store.enqueue_execution_job(
+                job_id="failed-job", task_ids=("task-one",),
+                requested_by="owner", now=datetime.now(timezone.utc),
+            )
+            def fail(job):
+                raise ValueError("Planner response was invalid; token=secret-value")
+            service = ExecutionJobService(
+                store,
+                scheduler=type("Scheduler", (), {"dispatch_plan": lambda self, ids: None})(),
+                execution_handler=fail,
+                worker_id="failure-runner",
+            )
+            try:
+                service.run_once()
+                error = store.get_execution_job("failed-job")["error"]
+                self.assertIn("Planner response was invalid", error)
+                self.assertIn("token=[redacted]", error)
+                self.assertNotIn("secret-value", error)
+            finally:
+                store.close()
+
     def test_job_runner_marks_qa_blocked_work_as_partial(self):
         with tempfile.TemporaryDirectory() as folder:
             store = SQLiteOrchestrationStore(Path(folder) / "jobs.sqlite3")
@@ -135,3 +159,5 @@ class ExecutionJobWorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

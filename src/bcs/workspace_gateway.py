@@ -126,9 +126,14 @@ class WorkspaceToolGateway:
             target = self._workspace.resolve_path(path)
             if target.exists() and not target.is_file():
                 return GatewayResult("error", "Requested workspace path is not a file.")
-            if not target.parent.is_dir():
-                return GatewayResult("error", "Parent directory must already exist.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Re-resolve after directory creation to re-check confinement and symlinks.
+            target = self._workspace.resolve_path(path)
+            if target.exists() and not target.is_file():
+                return GatewayResult("error", "Requested workspace path is not a file.")
             target.write_text(content, encoding="utf-8")
             return GatewayResult("completed", "File edit authorized and written.")
         except (OSError, UnicodeError, WorkspaceError) as exc:
             return GatewayResult("error", str(exc))
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

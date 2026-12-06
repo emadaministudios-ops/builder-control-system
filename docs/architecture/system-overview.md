@@ -10,6 +10,25 @@ Builder Control System (BCS) is an autonomous-by-default software-building team.
 
 BCS is intended to feel like an always-available builder, not a metered chat product. The product will not impose artificial message quotas, agent credits, coins, or per-task usage tiers. It must still enforce operational safeguards such as concurrency, memory, CPU, timeouts, output size, and provider limits so one task cannot starve the system or damage other work.
 
+## 1.1 Implementation status (2026-12-01)
+
+The architecture below remains the target product design. The current repository implements a substantial local development workflow, but it is not yet a fully autonomous, production cloud platform.
+
+| Area | Current state |
+|---|---|
+| Local API and dashboard | Running on the connected Windows development machine |
+| BRAIN planner | Structured dependency plans; separate planner provider supported |
+| Specialist workers | Nine roles registered when trusted Git workspaces and a provider are available |
+| Worktree isolation | Configured in the local launcher; Railway service is not yet configured with repository/worktree paths |
+| Source review and repair | Implemented as bounded controller-managed cycles |
+| Executable Docker QA | Configured locally; Railway health currently reports QA not configured |
+| Model providers | Groq preferred, Ollama fallback; current Groq requests return HTTP 403 |
+| Persistence | SQLite single-instance development adapter |
+| Cloud hosting | Railway development API is healthy, but is not yet a complete remote build runner |
+| Release | Human-gated; no automatic GitHub push or Railway deployment |
+
+The current local launcher limits specialist concurrency to one, uses Qwen 3.5 0.8B for planning, and unloads that planner model immediately after each call before specialist work uses Qwen 3.5 4B. This avoids keeping both models resident on the 8 GB development machine. The Groq 403 and the host's available memory affect throughput. See [Current Component Assessment](component-assessment.md) for observed test evidence and release blockers.
+
 ## 2. Confirmed product decisions
 
 - **Project scope:** Custom; not tied to one application or framework.
@@ -222,3 +241,5 @@ These foundations do not yet constitute a fully autonomous live builder. In part
 9. End-to-end verification with real model and sandbox environments.
 
 Each step must be small, verified and committed to `development`. Promotion to `main` requires review and explicit owner approval.
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

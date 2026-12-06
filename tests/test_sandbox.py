@@ -43,7 +43,7 @@ class SandboxCommandTests(unittest.TestCase):
     def test_workspace_is_mounted_only_at_fixed_container_path(self):
         command = self.build()
         mount = command[command.index("--mount") + 1]
-        self.assertTrue(mount.startswith(f"type=bind,src={self.root},dst=/workspace,rw"))
+        self.assertTrue(mount.startswith(f"type=bind,src={self.root},dst=/workspace"))
         self.assertEqual(command[command.index("--workdir") + 1], "/workspace")
 
     def test_worker_argv_is_preserved_without_shell_interpolation(self):
@@ -89,3 +89,5 @@ class SandboxCommandTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

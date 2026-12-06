@@ -35,6 +35,31 @@ class GitIntegrationCoordinator:
         "id_rsa", "id_ed25519", "credentials", "secrets.json",
         "service-account.json",
     }
+    _IGNORED_PATH_PARTS = {
+        ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        ".cache", ".venv", "venv", "node_modules", ".next", "dist", "build",
+        "coverage", "target", "vendor",
+    }
+    _IGNORED_SUFFIXES = {".pyc", ".pyo", ".log", ".tmp"}
+    _SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
+
+    @classmethod
+    def _is_sensitive_path(cls, name: str) -> bool:
+        path = Path(name)
+        basename = path.name.lower()
+        return (
+            basename in cls._SENSITIVE_PATH_PARTS
+            or (basename.startswith(".env.") and basename != ".env.example")
+            or path.suffix.lower() in cls._SENSITIVE_SUFFIXES
+        )
+
+    @classmethod
+    def _is_ignored_path(cls, name: str) -> bool:
+        path = Path(name)
+        return (
+            bool({part.lower() for part in path.parts} & cls._IGNORED_PATH_PARTS)
+            or path.suffix.lower() in cls._IGNORED_SUFFIXES
+        )
 
     def __init__(self, manager: GitWorktreeManager, *, max_groups: int = 32) -> None:
         if not isinstance(manager, GitWorktreeManager):
@@ -60,23 +85,40 @@ class GitIntegrationCoordinator:
 
     def _snapshot_group(self, group_id: str) -> tuple[str, ...]:
         record = self.manager.record_for_group(group_id)
+        tracked = self.manager._run(
+            ["ls-files"], cwd=record.path
+        ).stdout.splitlines()
+        blocked = [name for name in tracked if self._is_sensitive_path(name)]
+        if blocked:
+            raise GitWorktreeError(
+                "Refusing to snapshot files with credential-like names: "
+                + ", ".join(sorted(blocked))
+            )
+
+        # Remove already-committed caches/build output as well as ignoring new ones.
+        ignored_tracked = [name for name in tracked if self._is_ignored_path(name)]
+        if ignored_tracked:
+            self.manager._run(
+                ["rm", "-r", "--cached", "--ignore-unmatch", "--", *ignored_tracked],
+                cwd=record.path,
+            )
+
         changed = self.manager.changed_files(group_id)
         if not changed:
             commits = self.manager._run(
                 ["rev-list", "--reverse", f"{self.manager.base_ref}..{record.branch}"]
             ).stdout.splitlines()
             return tuple(commit for commit in commits if commit)
-        blocked = [
-            name for name in changed
-            if Path(name).name.lower() in self._SENSITIVE_PATH_PARTS
-            or Path(name).name.lower().startswith(".env.")
-        ]
+
+        blocked = [name for name in changed if self._is_sensitive_path(name)]
         if blocked:
             raise GitWorktreeError(
                 "Refusing to snapshot files with credential-like names: "
                 + ", ".join(sorted(blocked))
             )
-        self.manager._run(["add", "--all", "--", "."], cwd=record.path)
+        eligible = [name for name in changed if not self._is_ignored_path(name)]
+        if eligible:
+            self.manager._run(["add", "--all", "--", *eligible], cwd=record.path)
         staged = self.manager._run(
             ["diff", "--cached", "--name-only", "--"], cwd=record.path
         ).stdout.splitlines()
@@ -179,3 +221,5 @@ class GitIntegrationCoordinator:
 
 
 __all__ = ["IntegrationResult", "GitIntegrationCoordinator"]
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

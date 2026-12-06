@@ -54,6 +54,7 @@ class WorkerTask:
     dependency_ids: tuple[str, ...] = ()
     dependency_context: tuple[str, ...] = ()
     workspace_group_id: str = ""
+    request_context: str = ""
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,7 @@ class Orchestrator:
         acceptance_criteria: tuple[str, ...] | list[str],
         role: str = "builder",
         dependency_ids: tuple[str, ...] | list[str] = (),
+        request_context: str = "",
     ) -> TaskRecord:
         """Create a queued top-level task from a trusted controller/API request."""
         if not isinstance(task_id, str) or not task_id.strip() or len(task_id) > 128:
@@ -158,6 +160,8 @@ class Orchestrator:
             for item in dependency_ids
         ):
             raise ValueError("Dependency IDs must be unique, non-empty, and not self-referential.")
+        if not isinstance(request_context, str) or len(request_context) > 30000:
+            raise ValueError("Request context must be text of at most 30000 characters.")
         task = WorkerTask(
             task_id=task_id.strip(),
             parent_task_id="",
@@ -167,6 +171,7 @@ class Orchestrator:
             evidence_refs=(),
             dependency_ids=tuple(dependency_ids),
             workspace_group_id=task_id.strip(),
+            request_context=request_context,
         )
         now = datetime.now(timezone.utc)
         record = TaskRecord(task, TaskState.QUEUED, created_at=now, updated_at=now)
@@ -207,6 +212,10 @@ class Orchestrator:
                         or item.parent_task_id
                         if item.parent_task_id in proposed_tasks
                         else item.parent_task_id
+                    ),
+                    request_context=(
+                        proposed_tasks[item.parent_task_id].task.request_context
+                        if item.parent_task_id in proposed_tasks else ""
                     ),
                 )
                 proposed_tasks[task.task_id] = TaskRecord(
@@ -303,6 +312,7 @@ class Orchestrator:
             dependency_ids=record.task.dependency_ids,
             dependency_context=dependency_context,
             workspace_group_id=record.task.workspace_group_id or record.task.task_id,
+            request_context=record.task.request_context,
         )
         try:
             result = handler(dispatched_task)
@@ -372,6 +382,7 @@ class Orchestrator:
                 old.acceptance_criteria, old.evidence_refs, old.attempt + 1,
                 old.dependency_ids,
                 workspace_group_id=old.workspace_group_id,
+                request_context=old.request_context,
             )
             updated = TaskRecord(
                 task, TaskState.QUEUED, created_at=record.created_at,
@@ -398,3 +409,5 @@ __all__ = [
     "TaskState", "WorkerResultStatus", "WorkerResult", "WorkerTask",
     "TaskRecord", "DispatchOutcome", "OrchestrationSnapshot", "Orchestrator",
 ]
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

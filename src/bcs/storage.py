@@ -47,7 +47,11 @@ class SQLiteOrchestrationStore:
         self._connection.execute("PRAGMA busy_timeout = 10000")
         if self.database != ":memory:":
             self._connection.execute("PRAGMA journal_mode = WAL")
-        self._initialize()
+        try:
+            self._initialize()
+        except Exception:
+            self._connection.close()
+            raise
 
     def _initialize(self) -> None:
         with self._lock:
@@ -241,6 +245,7 @@ class SQLiteOrchestrationStore:
                 "attempt": task.attempt,
                 "dependency_ids": list(task.dependency_ids),
                 "workspace_group_id": task.workspace_group_id,
+                "request_context": task.request_context,
             },
             "state": record.state.value,
             "assigned_worker_id": record.assigned_worker_id,
@@ -291,6 +296,7 @@ class SQLiteOrchestrationStore:
                 attempt=raw["attempt"],
                 dependency_ids=tuple(raw.get("dependency_ids", ())),
                 workspace_group_id=raw.get("workspace_group_id", ""),
+                request_context=raw.get("request_context", ""),
             )
             raw_result = data["result"]
             result = None if raw_result is None else WorkerResult(
@@ -928,7 +934,9 @@ class SQLiteOrchestrationStore:
                 stamp = datetime.fromisoformat(data[key])
                 if stamp.tzinfo is None:
                     raise ValueError("Naive job timestamp.")
-            if not isinstance(data["task_ids"], list) or not data["task_ids"]:
+            if not isinstance(data["task_ids"], list):
+                raise ValueError("Invalid task list.")
+            if data.get("job_type", "tasks") != "build_request" and not data["task_ids"]:
                 raise ValueError("Invalid task list.")
             return {
                 "job_id": data["job_id"], "requested_by": data["requested_by"],
@@ -948,7 +956,7 @@ class SQLiteOrchestrationStore:
                               metadata: dict | None = None) -> dict:
         ids = tuple(task_ids)
         metadata = {} if metadata is None else metadata
-        if job_type not in {"tasks", "integration_qa"} or not isinstance(metadata, dict):
+        if job_type not in {"tasks", "integration_qa", "build_request"} or not isinstance(metadata, dict):
             raise StorageError("Execution job type or metadata is invalid.")
         if len(self._json(metadata).encode("utf-8")) > 16_384:
             raise StorageError("Execution job metadata exceeds the storage limit.")
@@ -956,7 +964,8 @@ class SQLiteOrchestrationStore:
             raise StorageError("Execution job ID is invalid.")
         if not isinstance(requested_by, str) or not requested_by or len(requested_by) > 256:
             raise StorageError("Execution job owner is invalid.")
-        if not 1 <= len(ids) <= 100 or len(set(ids)) != len(ids) or any(
+        minimum_ids = 0 if job_type == "build_request" else 1
+        if not minimum_ids <= len(ids) <= 100 or len(set(ids)) != len(ids) or any(
             not isinstance(item, str) or not item or len(item) > 256 for item in ids
         ):
             raise StorageError("Execution job task IDs are invalid.")
@@ -1207,3 +1216,5 @@ class SQLiteOrchestrationStore:
 
 
 __all__ = ["StorageError", "SQLiteOrchestrationStore"]
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

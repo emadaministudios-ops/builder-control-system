@@ -69,9 +69,27 @@ class GitIntegrationCoordinatorTests(unittest.TestCase):
         self.assertEqual("value = 'one'\n", (first.root / "shared.py").read_text())
         self.assertEqual("value = 'two'\n", (second.root / "shared.py").read_text())
 
-    def test_refuses_credential_like_files(self):
+    def test_removes_already_committed_generated_caches_before_integration(self):
+        workspace = self.manager.workspace_for_group("cache-test")
+        (workspace.root / "main.py").write_text("print('ok')" + chr(10), encoding="utf-8")
+        cache = workspace.root / "__pycache__"
+        cache.mkdir()
+        (cache / "main.cpython-314.pyc").write_bytes(b"not source")
+        git(workspace.root, "add", "--all")
+        git(workspace.root, "commit", "-m", "worker output with generated cache")
+        result = self.coordinator.integrate(
+            integration_id="cache-safe",
+            workspace_group_ids=["cache-test"],
+        )
+        self.assertEqual("awaiting_qa", result.status)
+        self.assertTrue((result.path / "main.py").is_file())
+        self.assertFalse((result.path / "__pycache__").exists())
+
+    def test_refuses_credential_like_files_even_when_already_committed(self):
         workspace = self.manager.workspace_for_group("secrets-test")
         (workspace.root / ".env").write_text("API_KEY=do-not-commit\n", encoding="utf-8")
+        git(workspace.root, "add", ".env")
+        git(workspace.root, "commit", "-m", "worker accidentally committed credentials")
         with self.assertRaisesRegex(GitWorktreeError, "credential-like"):
             self.coordinator.integrate(
                 integration_id="blocked",
@@ -98,3 +116,5 @@ class GitIntegrationCoordinatorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

@@ -32,6 +32,19 @@ from .runtime import BCSRuntime, create_runtime
 from .execution_jobs import ExecutionJobService
 from .providers import ProviderError
 from .policy import OperatingMode
+from .orchestrator import WorkerResult, WorkerResultStatus
+
+
+_SENSITIVE_ARCHIVE_NAMES = frozenset({
+    ".env", ".env.local", ".env.production", ".npmrc", ".pypirc",
+    "id_rsa", "id_ed25519", "credentials", "secrets.json",
+    "service-account.json",
+})
+_IGNORED_ARCHIVE_PARTS = frozenset({
+    ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".cache", ".venv", "venv", "node_modules", ".next", "dist", "build",
+    "coverage", "target", "vendor",
+})
 
 
 def _json_value(value: Any) -> Any:
@@ -114,6 +127,12 @@ class IntegrationQAInput(BaseModel):
     profile_id: str = Field(min_length=1, max_length=80)
 
 
+class IntegrationCreateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    integration_id: str = Field(min_length=1, max_length=200)
+    workspace_group_ids: list[str] = Field(min_length=1, max_length=32)
+
+
 def _qa_profiles_from_environment() -> dict[str, tuple[dict[str, Any], ...]]:
     """Load immutable, operator-owned QA profiles; API clients choose names only."""
     raw = os.environ.get("BCS_QA_PROFILES_JSON", "")
@@ -184,8 +203,14 @@ def _bootstrap_persistent_project_repository(repository_root: Path) -> None:
             "is created in its own BCS-managed worktree and branch.\\n",
             encoding="utf-8",
         )
+        (repository_root / ".gitignore").write_text(
+            "__pycache__/\\n*.py[cod]\\n.pytest_cache/\\n.mypy_cache/\\n.ruff_cache/\\n"
+            ".cache/\\n.venv/\\nvenv/\\nnode_modules/\\n.next/\\ndist/\\nbuild/\\n"
+            "coverage/\\ntarget/\\n.env*\\n!.env.example\\n*.pem\\n*.key\\n*.p12\\n*.pfx\\n",
+            encoding="utf-8",
+        )
         subprocess.run(
-            ["git", "-C", str(repository_root), "add", "README.md"],
+            ["git", "-C", str(repository_root), "add", "README.md", ".gitignore"],
             check=True, capture_output=True, text=True, timeout=15, shell=False,
         )
         subprocess.run(
@@ -226,6 +251,7 @@ def _git_manager_from_environment():
             repository_root=repository_root,
             worktree_root=worktree_root,
             base_ref="development",
+            max_active=int(os.environ.get("BCS_MAX_ACTIVE_WORKTREES", "64")),
         )
     except (GitWorktreeError, OSError, ValueError) as exc:
         raise RuntimeError("Trusted BCS Git integration could not be initialized.") from exc
@@ -248,13 +274,26 @@ def _register_default_workers(runtime: BCSRuntime, git_manager) -> tuple[str, ..
     registered = []
     for role in roles:
         worker_id = "worker-" + role
-        runtime.register_model_worker(
-            worker_id=worker_id,
-            role=role,
-            workspace_factory=git_manager.workspace_for_task,
-            mode=mode,
-            capabilities=frozenset({"workspace.read", "workspace.edit"}),
-        )
+        if role == "qa-engineer":
+            # The QA specialist hands execution to the controller-owned Docker
+            # runner after worktree integration. It must never invent test results.
+            runtime.orchestrator.register_worker(
+                worker_id=worker_id,
+                role=role,
+                handler=lambda task: WorkerResult(
+                    WorkerResultStatus.COMPLETED,
+                    "Executable QA is delegated to the controller-owned Docker runner "
+                    "after project integration. No tests are claimed as passed here.",
+                ),
+            )
+        else:
+            runtime.register_model_worker(
+                worker_id=worker_id,
+                role=role,
+                workspace_factory=git_manager.workspace_for_task,
+                mode=mode,
+                capabilities=frozenset({"workspace.read", "workspace.edit"}),
+            )
         registered.append(worker_id)
     return tuple(registered)
 
@@ -304,10 +343,249 @@ def create_app(
             ) if provider_available else None
         )
         def execute_background_workflow(job):
-            if job.get("job_type", "tasks") == "tasks":
+            if job.get("job_type", "tasks") in {"tasks", "build_request"}:
+                task_ids = list(job.get("task_ids", []))
+                if job.get("job_type") == "build_request":
+                    metadata = job.get("metadata", {})
+                    objective = metadata.get("objective")
+                    criteria = metadata.get("acceptance_criteria", [])
+                    if not isinstance(objective, str) or not objective.strip():
+                        raise ValueError("Queued build is missing its objective.")
+                    if not isinstance(criteria, list) or any(not isinstance(item, str) for item in criteria):
+                        raise ValueError("Queued build acceptance criteria are invalid.")
+                    plan, records = active_runtime.plan_and_create_tasks(objective, criteria)
+                    task_ids = [record.task.task_id for record in records]
+                if not task_ids:
+                    raise RuntimeError("Build planning produced no executable specialist tasks.")
                 if qa_supervisor is None:
                     raise RuntimeError("No model provider is configured for task execution.")
-                return active_runtime.execute_plan_with_qa(job["task_ids"], qa_supervisor)
+                outcomes = active_runtime.execute_plan_with_qa(task_ids, qa_supervisor)
+                if active_git_manager is not None and outcomes:
+                    # Model workers can author text-based WordprocessingML, but a
+                    # .docx deliverable must be packaged as a real OOXML ZIP file.
+                    # Run this fixed, controller-owned normalizer in the isolated
+                    # Docker image before integration; never trust a model claim.
+                    for item in outcomes:
+                        changed = (item.get("result") or {}).get("changed_files", [])
+                        if (
+                            item.get("state") != "completed"
+                            or not any(str(path).lower().endswith(".docx") for path in changed)
+                        ):
+                            continue
+                        record = active_runtime.orchestrator.get_task(item["task_id"])
+                        if record is None:
+                            item["state"] = "partial"
+                            item["artifact_packaging"] = {
+                                "status": "blocked",
+                                "reason": "The document-producing task record is unavailable.",
+                            }
+                            return outcomes
+                        image = os.environ.get("BCS_QA_DOCKER_IMAGE", "").strip()
+                        allowed_images = frozenset(
+                            part.strip() for part in os.environ.get("BCS_QA_ALLOWED_IMAGES", "").split(",")
+                            if part.strip()
+                        )
+                        if not image or image not in allowed_images:
+                            item["state"] = "partial"
+                            item["artifact_packaging"] = {
+                                "status": "blocked",
+                                "reason": "A trusted Docker image is required to package DOCX artifacts.",
+                            }
+                            return outcomes
+                        try:
+                            mode = OperatingMode(os.environ.get(
+                                "BCS_QA_MODE", os.environ.get("BCS_WORKER_MODE", "autonomous")
+                            ).strip().lower())
+                            from .qa_runner import QACheckSpec
+                            packaging = active_runtime.run_executable_qa(
+                                record.task,
+                                (QACheckSpec(
+                                    check_id="docx-package",
+                                    name="Package WordprocessingML as a valid DOCX",
+                                    request_id="docx-package-" + uuid4().hex,
+                                    argv=("python", "/opt/bcs/qa_scripts/docx_packager.py", "/workspace"),
+                                ),),
+                                workspace_factory=active_git_manager.workspace_for_task,
+                                docker_executable=os.environ.get("BCS_DOCKER_EXECUTABLE", "docker"),
+                                image=image,
+                                allowed_images=allowed_images,
+                                mode=mode,
+                            )
+                            item["artifact_packaging"] = {
+                                "status": packaging.status.value,
+                                "evidence_refs": [
+                                    check.evidence_ref for check in packaging.checks if check.evidence_ref
+                                ],
+                                "checks": [
+                                    {"check_id": check.check_id, "status": check.status.value,
+                                     "exit_code": check.exit_code, "details": check.details[:1000]}
+                                    for check in packaging.checks
+                                ],
+                            }
+                            if packaging.status.value != "passed":
+                                item["state"] = "partial"
+                                item["artifact_packaging"]["reason"] = (
+                                    "DOCX packaging did not pass; integration was stopped."
+                                )
+                                return outcomes
+                        except (ValueError, RuntimeError, OSError) as exc:
+                            item["state"] = "partial"
+                            item["artifact_packaging"] = {
+                                "status": "blocked", "reason": str(exc)[:1000],
+                            }
+                            return outcomes
+                if active_git_manager is None or not outcomes:
+                    return outcomes
+                if any(
+                    item.get("state") != "completed"
+                    or item.get("qa", {}).get("status") not in {"source_review_complete", "not_applicable"}
+                    for item in outcomes
+                ):
+                    return outcomes
+                # Integrate only workspaces that actually produced files. Analysis-only
+                # and controller-owned QA tasks intentionally do not provision worktrees.
+                changed_task_ids = {
+                    item.get("task_id")
+                    for item in outcomes
+                    if item.get("state") == "completed"
+                    and (item.get("result") or {}).get("changed_files")
+                }
+                selected_records = [
+                    item for item in active_runtime.orchestrator.snapshot().tasks
+                    if item.task.task_id in changed_task_ids
+                ]
+                group_ids = list(dict.fromkeys(
+                    item.task.workspace_group_id for item in selected_records
+                    if item.task.workspace_group_id
+                ))
+                if not group_ids:
+                    outcomes.append({
+                        "task_id": "integration-" + job["job_id"],
+                        "state": "failed",
+                        "worker_id": "git-integration",
+                        "reason": "Completed tasks did not retain persistent workspace group IDs.",
+                        "result": None,
+                        "qa": {"status": "blocked", "reason": "No project worktrees were available to integrate."},
+                    })
+                    return outcomes
+                integration_id = "build-" + job["job_id"]
+                try:
+                    integration = active_runtime.integrate_completed_work(
+                        manager=active_git_manager,
+                        integration_id=integration_id,
+                        workspace_group_ids=group_ids,
+                    )
+                except (KeyError, ValueError, RuntimeError) as exc:
+                    outcomes.append({
+                        "task_id": integration_id,
+                        "state": "failed",
+                        "worker_id": "git-integration",
+                        "reason": str(exc)[:1000],
+                        "result": None,
+                        "qa": {"status": "blocked", "reason": "Project changes could not be safely integrated."},
+                    })
+                    return outcomes
+                integrated = integration.status == "awaiting_qa"
+                qa_status = "blocked"
+                qa_reason = integration.reason[:1000]
+                qa_details = {}
+                if integrated:
+                    changed_files = [
+                        path
+                        for item in outcomes
+                        for path in (item.get("result") or {}).get("changed_files", [])
+                    ]
+                    profiles = _qa_profiles_from_environment()
+                    profile_ids = []
+                    if any(str(path).lower().endswith(".docx") for path in changed_files):
+                        profile_ids.append("docx-integrity")
+                    if any(str(path).lower().endswith(".py") for path in changed_files):
+                        profile_ids.append("python-unit-tests")
+                    profile_checks = [
+                        check
+                        for profile_id in profile_ids
+                        for check in profiles.get(profile_id, ())
+                    ]
+                    image = os.environ.get("BCS_QA_DOCKER_IMAGE", "").strip()
+                    allowed_images = frozenset(
+                        item.strip() for item in os.environ.get("BCS_QA_ALLOWED_IMAGES", "").split(",")
+                        if item.strip()
+                    )
+                    if not profile_checks:
+                        qa_status = "awaiting_executable_qa"
+                        qa_reason = (
+                            "Integration was created, but no controller-owned QA profile matched "
+                            "the generated file types. The build is not verified."
+                        )
+                    elif not image or image not in allowed_images:
+                        qa_status = "blocked"
+                        qa_reason = "The configured Docker QA image is missing or not allowlisted."
+                    else:
+                        from .qa_runner import QACheckSpec
+                        checks = tuple(
+                            QACheckSpec(
+                                check_id=item["check_id"],
+                                name=item["name"],
+                                request_id="qa-request-" + uuid4().hex,
+                                argv=item["argv"],
+                            )
+                            for item in profile_checks
+                        )
+                        try:
+                            mode = OperatingMode(os.environ.get(
+                                "BCS_QA_MODE", os.environ.get("BCS_WORKER_MODE", "autonomous")
+                            ).strip().lower())
+                            active_runtime.run_integration_qa(
+                                manager=active_git_manager,
+                                integration_id=integration.integration_id,
+                                checks=checks,
+                                docker_executable=os.environ.get("BCS_DOCKER_EXECUTABLE", "docker"),
+                                image=image,
+                                allowed_images=allowed_images,
+                                mode=mode,
+                            )
+                            history = active_runtime.integration_qa_history(integration.integration_id)
+                            if not history:
+                                raise RuntimeError("Docker QA returned without a durable assessment.")
+                            assessment = history[-1]
+                            qa_status = assessment["status"]
+                            qa_reason = (
+                                "Controller-owned Docker QA executed against the exact integrated commit."
+                                if qa_status == "passed"
+                                else "Controller-owned Docker QA did not pass; the artifact is not verified."
+                            )
+                            qa_details = {
+                                "commit_sha": assessment["commit_sha"],
+                                "qa_run_id": assessment["qa_run_id"],
+                                "executed_checks": assessment["executed_check_count"],
+                                "evidence_refs": list(assessment["evidence_refs"]),
+                                "checks": list(assessment["checks"]),
+                            }
+                        except (ValueError, RuntimeError, OSError) as exc:
+                            qa_status = "blocked"
+                            qa_reason = str(exc)[:1000]
+                outcomes.append({
+                    "task_id": integration.integration_id,
+                    "state": (
+                        "completed" if integrated and qa_status == "passed"
+                        else "partial" if integrated else "blocked"
+                    ),
+                    "worker_id": "git-integration",
+                    "reason": integration.reason[:2000],
+                    "result": {
+                        "status": integration.status,
+                        "branch": integration.branch,
+                        "commit_sha": integration.commit_sha,
+                        "included_groups": list(integration.included_groups),
+                        "conflicts": list(integration.conflicts),
+                        "download_url": (
+                            f"/v1/integrations/{integration.integration_id}/download"
+                            if integrated else None
+                        ),
+                    },
+                    "qa": {"status": qa_status, "reason": qa_reason, **qa_details},
+                })
+                return outcomes
             if job.get("job_type") != "integration_qa":
                 raise ValueError("Unsupported background workflow type.")
             integration_id = job["metadata"].get("integration_id")
@@ -364,6 +642,37 @@ def create_app(
                 },
             }]
         execution_handler = execute_background_workflow
+    else:
+        def execute_unintegrated_build(job):
+            task_ids = list(job.get("task_ids", []))
+            if job.get("job_type") == "build_request":
+                metadata = job.get("metadata", {})
+                objective = metadata.get("objective")
+                criteria = metadata.get("acceptance_criteria", [])
+                if not isinstance(objective, str) or not objective.strip():
+                    raise ValueError("Queued build is missing its objective.")
+                plan, records = active_runtime.plan_and_create_tasks(objective, criteria)
+                task_ids = [record.task.task_id for record in records]
+            elif job.get("job_type") != "tasks":
+                raise RuntimeError("This workflow requires a configured persistent Git workspace.")
+            if not task_ids:
+                raise RuntimeError("Build planning produced no executable specialist tasks.")
+            result = active_runtime.scheduler.dispatch_plan(task_ids)
+            return [{
+                "task_id": item.task_id,
+                "state": item.state.value,
+                "worker_id": item.worker_id,
+                "reason": item.reason[:2000],
+                "result": None if item.result is None else {
+                    "status": item.result.status.value,
+                    "summary": item.result.summary[:12000],
+                    "changed_files": list(item.result.changed_files)[:200],
+                    "evidence_refs": list(item.result.evidence_refs)[:200],
+                    "blockers": list(item.result.blockers)[:100],
+                },
+                "qa": {"status": "not_configured", "reason": "Persistent integration and QA are not configured."},
+            } for item in result.outcomes]
+        execution_handler = execute_unintegrated_build
     active_job_service = execution_job_service or ExecutionJobService(
         active_runtime.store, active_runtime.scheduler,
         execution_handler=execution_handler,
@@ -643,48 +952,24 @@ def create_app(
             "Report unexecuted tests, blockers and unresolved limitations honestly.",
         ]
         try:
-            plan, records = active_runtime.plan_and_create_tasks(
-                payload.objective, criteria
+            job = active_job_service.enqueue_workflow(
+                "build_request",
+                (),
+                principal.actor_id,
+                metadata={
+                    "objective": payload.objective,
+                    "acceptance_criteria": criteria,
+                },
             )
-            job = active_job_service.enqueue(
-                [record.task.task_id for record in records], principal.actor_id
-            )
-        except ProviderError as exc:
-            provider_message = str(exc)
-            if "No model provider has been configured" in provider_message:
-                provider_message = (
-                    "No model provider is available. Configure server-side provider credentials "
-                    "and a valid provider model in Railway Variables, then retry."
-                )
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"BCS model provider request failed: {provider_message}",
-            ) from exc
         except (ValueError, RuntimeError) as exc:
-            # Return a bounded, actionable reason to the authenticated operator.
-            # Do not include tracebacks, request headers, or provider credentials.
             reason = str(exc).strip()[:300] or "No additional diagnostic was provided."
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"BCS could not plan or enqueue this build ({type(exc).__name__}): {reason}",
+                detail=f"BCS could not queue this build ({type(exc).__name__}): {reason}",
             ) from exc
         return {
-            "plan": {
-                "objective": plan.objective,
-                "acceptance_criteria": list(plan.acceptance_criteria),
-                "execution_order": list(plan.execution_order),
-                "steps": [
-                    {
-                        "step_id": step.step_id,
-                        "role": step.role,
-                        "objective": step.objective,
-                        "acceptance_criteria": list(step.acceptance_criteria),
-                        "depends_on": list(step.depends_on),
-                    }
-                    for step in plan.steps
-                ],
-            },
-            "task_ids": [record.task.task_id for record in records],
+            "accepted": True,
+            "planning": "queued",
             "job": _json_value(job),
             "status_url": f"/v1/execution-jobs/{job['job_id']}",
         }
@@ -787,10 +1072,121 @@ def create_app(
             ],
         }
 
+    @app.post("/v1/integrations", status_code=status.HTTP_201_CREATED)
+    def create_integration(
+        payload: IntegrationCreateInput,
+        principal: Principal = Depends(require_principal),
+    ):
+        require_scope(principal, "tasks:execute")
+        if principal.actor_type.value != "human":
+            raise HTTPException(status_code=403, detail="Only an authenticated human may integrate completed work.")
+        manager = app.state.bcs_git_manager
+        if manager is None:
+            raise HTTPException(status_code=503, detail="Persistent project workspaces are not configured.")
+        try:
+            result = active_runtime.integrate_completed_work(
+                manager=manager,
+                integration_id=payload.integration_id,
+                workspace_group_ids=payload.workspace_group_ids,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="A workspace group was not found.") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)[:1000]) from exc
+        return {
+            "integration": {
+                "integration_id": result.integration_id,
+                "branch": result.branch,
+                "status": result.status,
+                "included_groups": list(result.included_groups),
+                "commit_sha": result.commit_sha,
+                "conflicts": list(result.conflicts),
+                "reason": result.reason,
+                "download_url": (
+                    f"/v1/integrations/{result.integration_id}/download"
+                    if result.status == "awaiting_qa" else None
+                ),
+            }
+        }
+
     @app.get("/v1/integrations")
     def list_integrations(principal: Principal = Depends(require_principal)):
         require_scope(principal, "integrations:read")
-        return {"integrations": _json_value(active_runtime.integration_history())}
+        integrations = []
+        for item in active_runtime.integration_history():
+            view = {key: value for key, value in item.items() if key != "path"}
+            if item.get("status") == "awaiting_qa":
+                view["download_url"] = f"/v1/integrations/{item['integration_id']}/download"
+            integrations.append(_json_value(view))
+        return {"integrations": integrations}
+
+    @app.get("/v1/integrations/{integration_id}/download")
+    def download_integration(integration_id: str, principal: Principal = Depends(require_principal)):
+        require_scope(principal, "tasks:read")
+        manager = app.state.bcs_git_manager
+        if manager is None:
+            raise HTTPException(status_code=503, detail="Persistent project workspaces are not configured.")
+        integration = next(
+            (item for item in active_runtime.integration_history()
+             if item["integration_id"] == integration_id),
+            None,
+        )
+        if integration is None:
+            raise HTTPException(status_code=404, detail="Integration not found.")
+        if integration.get("status") != "awaiting_qa":
+            raise HTTPException(status_code=409, detail="Integration is not available for download.")
+        try:
+            checkout = Path(integration["path"]).resolve(strict=True)
+            trusted_root = manager.worktree_root.resolve(strict=True)
+            checkout.relative_to(trusted_root)
+            head = manager._run(["rev-parse", "HEAD"], cwd=checkout).stdout.strip()
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            raise HTTPException(status_code=404, detail="Trusted integration checkout was not found.") from exc
+        if head != integration.get("commit_sha"):
+            raise HTTPException(status_code=409, detail="Integration checkout no longer matches its recorded commit.")
+        working_tree = manager._run(
+            ["status", "--porcelain", "--untracked-files=all"], cwd=checkout
+        ).stdout.strip()
+        if working_tree:
+            raise HTTPException(status_code=409, detail="Integration checkout has uncommitted changes.")
+        archive = BytesIO()
+        total_bytes = 0
+        file_count = 0
+        try:
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                for path in checkout.rglob("*"):
+                    relative = path.relative_to(checkout)
+                    if (
+                        any(part.lower() in _IGNORED_ARCHIVE_PARTS for part in relative.parts)
+                        or path.is_symlink()
+                        or not path.is_file()
+                        or path.suffix.lower() in {".pyc", ".pyo", ".log", ".tmp"}
+                    ):
+                        continue
+                    lower_name = path.name.lower()
+                    if (
+                        lower_name in _SENSITIVE_ARCHIVE_NAMES
+                        or lower_name.startswith(".env")
+                        or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
+                    ):
+                        continue
+                    size = path.stat().st_size
+                    total_bytes += size
+                    file_count += 1
+                    if total_bytes > 50 * 1024 * 1024 or file_count > 5000:
+                        raise HTTPException(status_code=413, detail="Integration archive exceeds download limits.")
+                    bundle.write(path, arcname=relative.as_posix())
+        except HTTPException:
+            raise
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Integration archive could not be created.") from exc
+        archive.seek(0)
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "-", integration_id)[:80] or "integration"
+        return StreamingResponse(
+            iter([archive.getvalue()]),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}.zip"'},
+        )
 
     @app.post("/v1/integrations/{integration_id}/qa", status_code=status.HTTP_202_ACCEPTED)
     def enqueue_integration_qa(
@@ -906,3 +1302,5 @@ def create_app(
 
 
 __all__ = ["create_app"]
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

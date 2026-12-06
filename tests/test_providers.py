@@ -62,19 +62,91 @@ class ProviderConfigTests(unittest.TestCase):
 
 
 class OpenAICompatibleProviderTests(unittest.TestCase):
-    def test_ollama_style_chat_request(self):
+    def test_ollama_native_chat_request_disables_thinking(self):
         config = ProviderConfig(
-            "ollama", "http://127.0.0.1:11434/v1/", "llama3.2"
+            "ollama", "http://127.0.0.1:11434/v1/", "qwen3.5:4b"
         )
         provider = OpenAICompatibleProvider(config)
-        fake = FakeResponse(response_body())
+        fake = FakeResponse(json.dumps({
+            "model": "qwen3.5:4b",
+            "message": {"role": "assistant", "content": "READY"},
+            "done": True,
+            "prompt_eval_count": 5,
+            "eval_count": 2,
+        }).encode())
         with patch("urllib.request.urlopen", return_value=fake) as open_url:
-            result = provider.complete([{"role": "user", "content": "Hi"}])
+            result = provider.complete(
+                [{"role": "user", "content": "Reply with exactly READY"}],
+                temperature=0, max_tokens=24, json_mode=True,
+            )
         request = open_url.call_args.args[0]
-        self.assertEqual(request.full_url, "http://127.0.0.1:11434/v1/chat/completions")
+        payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/chat")
+        self.assertEqual(request.get_header("Connection"), "close")
         self.assertIsNone(request.get_header("Authorization"))
-        self.assertEqual(result.content, "Hello from model")
-        self.assertEqual(result.provider_id, "ollama")
+        self.assertEqual(payload["format"], "json")
+        self.assertFalse(payload["think"])
+        self.assertFalse(payload["stream"])
+        self.assertEqual(payload["options"]["num_predict"], 24)
+        self.assertEqual(payload["messages"][0]["content"], "Reply with exactly READY")
+        self.assertEqual(result.content, "READY")
+        self.assertEqual(result.model, "qwen3.5:4b")
+        self.assertEqual(result.usage, {"prompt_tokens": 5, "completion_tokens": 2})
+
+    def test_ollama_planner_provider_uses_native_chat_api(self):
+        config = ProviderConfig(
+            "ollama-planner", "http://127.0.0.1:11434/v1", "qwen3.5:0.8b"
+        )
+        fake = FakeResponse(json.dumps({
+            "model": "qwen3.5:0.8b",
+            "message": {"role": "assistant", "content": "READY"},
+            "done": True,
+            "prompt_eval_count": 5,
+            "eval_count": 3,
+        }).encode())
+        with patch("urllib.request.urlopen", return_value=fake) as open_url:
+            result = OpenAICompatibleProvider(config).complete(
+                [{"role": "user", "content": "Return JSON."}],
+                temperature=0, max_tokens=24, json_mode=True,
+            )
+        request = open_url.call_args.args[0]
+        payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/chat")
+        self.assertFalse(payload["think"])
+        self.assertEqual(payload["keep_alive"], 0)
+        self.assertEqual(payload["options"]["num_predict"], 24)
+        self.assertEqual(result.model, "qwen3.5:0.8b")
+
+    def test_ollama_planner_keeps_shared_worker_model_loaded(self):
+        config = ProviderConfig(
+            "ollama-planner", "http://127.0.0.1:11434/v1", "qwen3.5:4b"
+        )
+        fake = FakeResponse(json.dumps({
+            "model": "qwen3.5:4b",
+            "message": {"role": "assistant", "content": "READY"},
+            "done": True,
+        }).encode())
+        with patch.dict(os.environ, {"BCS_OLLAMA_MODEL": "qwen3.5:4b"}):
+            with patch("urllib.request.urlopen", return_value=fake) as open_url:
+                OpenAICompatibleProvider(config).complete(
+                    [{"role": "user", "content": "Reply READY."}],
+                    temperature=0, max_tokens=8,
+                )
+        payload = json.loads(open_url.call_args.args[0].data.decode("utf-8"))
+        self.assertEqual(payload["keep_alive"], "5m")
+
+    def test_ollama_native_chat_rejects_empty_content(self):
+        config = ProviderConfig("ollama", "http://localhost:11434/v1", "qwen3.5:4b")
+        fake = FakeResponse(json.dumps({
+            "model": "qwen3.5:4b",
+            "message": {"role": "assistant", "content": ""},
+            "done": True,
+        }).encode())
+        with patch("urllib.request.urlopen", return_value=fake):
+            with self.assertRaises(ProviderError):
+                OpenAICompatibleProvider(config).complete(
+                    [{"role": "user", "content": "Hi"}]
+                )
 
     def test_gpt6_cloud_provider_uses_reasoning_compatible_parameters(self):
         config = ProviderConfig(
@@ -107,6 +179,21 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
                 )
         request = open_url.call_args.args[0]
         self.assertEqual(request.get_header("Authorization"), "Bearer test-secret")
+
+    def test_openai_compatible_json_mode_requests_json_object(self):
+        config = ProviderConfig(
+            "cloud", "https://api.example.com/v1", "cloud-model",
+            api_key_env="BCS_TEST_MODEL_KEY",
+        )
+        fake = FakeResponse(response_body('{"ok":true}'))
+        with patch.dict(os.environ, {"BCS_TEST_MODEL_KEY": "test-secret"}):
+            with patch("urllib.request.urlopen", return_value=fake) as open_url:
+                OpenAICompatibleProvider(config).complete(
+                    [{"role": "user", "content": "Return JSON."}], json_mode=True
+                )
+        request = open_url.call_args.args[0]
+        payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
 
     def test_missing_cloud_credential_fails_without_network(self):
         config = ProviderConfig(
@@ -165,13 +252,24 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
     def test_environment_loads_both_local_and_cloud_provider_definitions(self):
         values = {
             "BCS_OLLAMA_MODEL": "llama3.2",
+            "BCS_OLLAMA_TIMEOUT_SECONDS": "123",
+            "BCS_OLLAMA_PLANNER_MODEL": "qwen3.5:0.8b",
+            "BCS_OLLAMA_PLANNER_TIMEOUT_SECONDS": "180",
             "BCS_CLOUD_MODEL": "cloud-model",
             "BCS_CLOUD_BASE_URL": "https://api.example.com/v1",
             "BCS_CLOUD_API_KEY_ENV": "MY_MODEL_KEY",
         }
         with patch.dict(os.environ, values, clear=True):
             configs = provider_configs_from_environment()
-        self.assertEqual({item.provider_id for item in configs}, {"ollama", "cloud"})
+        self.assertEqual(
+            {item.provider_id for item in configs},
+            {"ollama", "ollama-planner", "cloud"},
+        )
+        ollama = next(item for item in configs if item.provider_id == "ollama")
+        self.assertEqual(ollama.timeout_seconds, 123.0)
+        planner = next(item for item in configs if item.provider_id == "ollama-planner")
+        self.assertEqual(planner.model, "qwen3.5:0.8b")
+        self.assertEqual(planner.timeout_seconds, 180.0)
         cloud = next(item for item in configs if item.provider_id == "cloud")
         self.assertEqual(cloud.api_key_env, "MY_MODEL_KEY")
 
@@ -260,3 +358,5 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

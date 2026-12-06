@@ -17,12 +17,13 @@ from bcs.workspace_gateway import WorkspaceToolGateway
 
 class FakeProviders:
     def __init__(self, content):
-        self.content = content
+        self.responses = list(content) if isinstance(content, list) else [content]
         self.calls = []
 
     def complete(self, messages, **kwargs):
         self.calls.append((messages, kwargs))
-        return ProviderResponse("fake", "fake-model", self.content)
+        content = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        return ProviderResponse("fake", "fake-model", content)
 
 
 class ModelWorkerTests(unittest.TestCase):
@@ -147,6 +148,18 @@ class ModelWorkerTests(unittest.TestCase):
         self.assertEqual(result.status, WorkerResultStatus.ERROR)
         self.assertIn("ValueError", result.summary)
 
+    def test_invalid_model_json_gets_one_corrective_retry(self):
+        valid = (
+            '{"summary":"Created the requested file","edits":['
+            '{"path":"src/retried.py","content":"safe"}],"blockers":[]}'
+        )
+        worker, providers = self.worker(["not-json", valid])
+        result = worker(self.task)
+        self.assertEqual(result.status, WorkerResultStatus.COMPLETED)
+        self.assertEqual(len(providers.calls), 2)
+        self.assertIn("failed validation", providers.calls[1][0][-1]["content"])
+        self.assertTrue(providers.calls[1][1]["json_mode"])
+
     def test_model_cannot_propose_path_traversal(self):
         worker, _ = self.worker(
             '{"summary":"Bad edit","edits":[{"path":"../outside.py","content":"x"}],"blockers":[]}'
@@ -169,6 +182,152 @@ class ModelWorkerTests(unittest.TestCase):
         self.assertEqual(result.status, WorkerResultStatus.ERROR)
         self.assertFalse((self.root / "src/a.py").exists())
 
+    def test_requirements_analyst_is_analysis_only(self):
+        providers = FakeProviders(
+            '{"summary":"Requirements are to create a CLI, tests, and README.",'
+            '"edits":[],"blockers":[]}'
+        )
+        worker = ModelWorker(
+            worker_id="requirements-worker",
+            role="requirements-analyst",
+            providers=providers,
+            gateway_factory=lambda task: self.gateway(task),
+        )
+        task = WorkerTask(
+            task_id="requirements-task", parent_task_id="",
+            role="requirements-analyst",
+            objective="Analyze the project requirements.",
+            acceptance_criteria=("Identify required files.",),
+            evidence_refs=(),
+        )
+        result = worker(task)
+        self.assertEqual(result.status, WorkerResultStatus.COMPLETED)
+        self.assertEqual(result.changed_files, ())
+        prompt = providers.calls[0][0][1]["content"]
+        self.assertIn("You are analysis-only", prompt)
+        self.assertTrue(providers.calls[0][1]["json_mode"])
+
+    def test_requirements_analyst_receives_original_request_context(self):
+        providers = FakeProviders(
+            '{"summary":"Requirements derived from the supplied request.",'
+            '"edits":[],"blockers":[]}'
+        )
+        worker = ModelWorker(
+            worker_id="requirements-worker",
+            role="requirements-analyst",
+            providers=providers,
+            gateway_factory=lambda task: self.gateway(task),
+        )
+        task = WorkerTask(
+            task_id="requirements-context", parent_task_id="",
+            role="requirements-analyst",
+            objective="Define requirements for the assigned page.",
+            acceptance_criteria=("The page heading is Sakhile.",),
+            evidence_refs=(),
+            request_context="Original user request: Create a .Doc page with Sakhile as heading.",
+        )
+        result = worker(task)
+        self.assertEqual(result.status, WorkerResultStatus.COMPLETED)
+        prompt = providers.calls[0][0][1]["content"]
+        self.assertIn("Original user request: Create a .Doc page with Sakhile as heading.", prompt)
+        self.assertIn("Do not block merely because a separate parent prompt", prompt)
+
+    def test_requirements_analyst_ignores_only_false_missing_parent_context_blocker(self):
+        providers = FakeProviders(
+            '{"summary":"Requirements are clear from the original request.",'
+            '"edits":[],"blockers":['
+            '"Missing source code and build configuration required to implement the document generation logic.",'
+            '"Cannot verify or run QA tests without access to the application test framework or execution environment.",'
+            '"The role boundary prohibits creating application code, but the acceptance criteria require generating a deliverable."'
+            ']}'
+        )
+        worker = ModelWorker(
+            worker_id="requirements-worker",
+            role="requirements-analyst",
+            providers=providers,
+            gateway_factory=lambda task: self.gateway(task),
+        )
+        task = WorkerTask(
+            task_id="requirements-fallback", parent_task_id="",
+            role="requirements-analyst",
+            objective="Define requirements for a .Doc page with Sakhile as heading.",
+            acceptance_criteria=("Sakhile is the primary heading.",),
+            evidence_refs=(),
+            request_context="Original user request: Create a .Doc page with Sakhile as heading.",
+        )
+        result = worker(task)
+        self.assertEqual(result.status, WorkerResultStatus.COMPLETED)
+        self.assertEqual(result.blockers, ())
+
+    def test_requirements_analyst_preserves_real_missing_content_blocker(self):
+        providers = FakeProviders(
+            '{"summary":"The page content is unspecified.",'
+            '"edits":[],"blockers":["Missing user-provided content for the two-line page."]}'
+        )
+        worker = ModelWorker(
+            worker_id="requirements-worker",
+            role="requirements-analyst",
+            providers=providers,
+            gateway_factory=lambda task: self.gateway(task),
+        )
+        task = WorkerTask(
+            task_id="requirements-real-blocker", parent_task_id="",
+            role="requirements-analyst",
+            objective="Create a page showing two lines of text.",
+            acceptance_criteria=("The page contains exactly two lines.",),
+            evidence_refs=(),
+            request_context="Original user request: Create a two-line page.",
+        )
+        result = worker(task)
+        self.assertEqual(result.status, WorkerResultStatus.BLOCKED)
+        self.assertIn("Missing user-provided content", result.blockers[0])
+
+    def test_builder_gets_controller_docx_packaging_contract(self):
+        providers = FakeProviders(
+            '{"summary":"Created a raw WordprocessingML document part for controller packaging.",'
+            '"edits":[{"path":"Sakhile_Document.docx","content":"<w:document xmlns:w=\\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\\"><w:body><w:p><w:r><w:t>Sakhile</w:t></w:r></w:p></w:body></w:document>"}],'
+            '"blockers":[]}'
+        )
+        worker = ModelWorker(
+            worker_id="builder-worker",
+            role="builder",
+            providers=providers,
+            gateway_factory=lambda task: self.gateway(task),
+        )
+        task = WorkerTask(
+            task_id="builder-docx", parent_task_id="",
+            role="builder",
+            objective="Create a .Doc page with Sakhile as heading.",
+            acceptance_criteria=("Sakhile is the primary heading.",),
+            evidence_refs=(),
+            request_context="Original user request: Create a .Doc page with Sakhile as heading.",
+        )
+        result = worker(task)
+        self.assertEqual(result.status, WorkerResultStatus.COMPLETED)
+        prompt = providers.calls[0][0][1]["content"]
+        self.assertIn("IMPLEMENTATION AUTHORITY", prompt)
+        self.assertIn("explicitly authorized to create new project files", prompt)
+        self.assertIn("DOCX ARTIFACT CONTRACT", prompt)
+        self.assertIn("trusted controller will package this XML", prompt)
+
+    def test_implementation_worker_recovers_once_from_speculative_blocker(self):
+        first = (
+            '{"summary":"Cannot proceed because the workspace has no project files.",'
+            '"edits":[],"blockers":["No existing project structure was provided."]}'
+        )
+        second = (
+            '{"summary":"Created the requested project file.","edits":['
+            '{"path":"src/generated.py","content":"print(\\\"ready\\\")\\n"}],'
+            '"blockers":[]}'
+        )
+        worker, providers = self.worker([first, second])
+        result = worker(self.task)
+        self.assertEqual(result.status, WorkerResultStatus.COMPLETED)
+        self.assertEqual(result.changed_files, ("src/generated.py",))
+        self.assertEqual((self.root / "src/generated.py").read_text(), 'print("ready")\n')
+        self.assertEqual(len(providers.calls), 2)
+        self.assertIn("An empty worktree is not a blocker", providers.calls[1][0][-1]["content"])
+
     def test_wrong_role_is_rejected_before_model_call(self):
         worker, providers = self.worker(
             '{"summary":"unused","edits":[],"blockers":["wrong role"]}'
@@ -184,3 +343,5 @@ class ModelWorkerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

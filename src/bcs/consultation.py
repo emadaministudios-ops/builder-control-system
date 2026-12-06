@@ -90,6 +90,7 @@ class SpecialistConsultant:
                 [{"role": "system", "content": system},
                  {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                 provider_id=self.provider_id, temperature=0.2, max_tokens=self.max_tokens,
+                json_mode=True,
             )
             data = json.loads(response.content)
         except (ProviderError, TypeError, json.JSONDecodeError) as exc:
@@ -216,6 +217,7 @@ class ConsultationRouter:
                 [{"role": "system", "content": system},
                  {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                 provider_id=self.provider_id, temperature=0.1, max_tokens=500,
+                json_mode=True,
             )
             data = json.loads(response.content)
         except (ProviderError, TypeError, json.JSONDecodeError) as exc:
@@ -244,3 +246,5 @@ class ConsultationRouter:
 
 
 __all__ = ["ALLOWED_SPECIALIST_ROLES", "SpecialistAdvice", "ConsultationError", "ConsultationRecord", "SpecialistConsultant", "ConsultationRoute", "ConsultationRouter"]
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

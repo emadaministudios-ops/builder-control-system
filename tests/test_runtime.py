@@ -174,6 +174,31 @@ class RuntimeCompositionTests(unittest.TestCase):
                     runtime.approvals.submit(self.request())
             self.assertTrue(path.exists())
 
+    def test_planner_limits_are_configurable_from_environment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            values = {
+                "BCS_PLANNER_MAX_STEPS": "7",
+                "BCS_PLANNER_MAX_TOKENS": "321",
+                "BCS_PLANNER_PROVIDER_ID": "ollama-planner",
+            }
+            with patch.dict(os.environ, values, clear=True):
+                with create_runtime(
+                    Path(folder) / "planner-limits.sqlite3",
+                    provider_configs=(),
+                ) as runtime:
+                    self.assertEqual(runtime.planner.max_steps, 7)
+                    self.assertEqual(runtime.planner.max_tokens, 321)
+                    self.assertEqual(runtime.planner.provider_id, "ollama-planner")
+
+    def test_scheduler_concurrency_is_configurable_from_environment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.dict(os.environ, {"BCS_MAX_CONCURRENCY": "1"}, clear=True):
+                with create_runtime(
+                    Path(folder) / "scheduler-concurrency.sqlite3",
+                    provider_configs=(),
+                ) as runtime:
+                    self.assertEqual(runtime.scheduler.max_concurrency, 1)
+
     def test_explicit_database_path_overrides_environment(self):
         with tempfile.TemporaryDirectory() as folder:
             env_path = Path(folder) / "env.sqlite3"
@@ -227,15 +252,21 @@ class RuntimeCompositionTests(unittest.TestCase):
             runtime = create_runtime(path)
             runtime.planner.providers = FakePlannerProvider()
             try:
-                plan, records = runtime.plan_and_create_tasks("Build an API.")
-                self.assertEqual(plan.execution_order, ("design", "build"))
-                self.assertEqual(len(records), 2)
+                plan, records = runtime.plan_and_create_tasks(
+                    "Build an API.", ["API is downloadable."]
+                )
+                self.assertEqual(plan.execution_order, ("design", "build", "qa-review"))
+                self.assertIn("Original user request:\nBuild an API.", records[0].task.request_context)
+                self.assertIn("API is downloadable.", records[1].task.request_context)
+                self.assertEqual(len(records), 3)
                 self.assertEqual(records[1].task.dependency_ids, (records[0].task.task_id,))
+                self.assertEqual(records[2].task.dependency_ids, (records[0].task.task_id, records[1].task.task_id))
             finally:
                 runtime.close()
             with create_runtime(path) as reopened:
                 restored = reopened.orchestrator.get_task(records[1].task.task_id)
                 self.assertEqual(restored.task.dependency_ids, (records[0].task.task_id,))
+                self.assertEqual(restored.task.request_context, records[1].task.request_context)
 
     def test_runtime_wires_sandboxed_executable_qa_and_evidence(self):
         captured = {}
@@ -433,6 +464,76 @@ class RuntimeCompositionTests(unittest.TestCase):
                 self.assertEqual(history[0].disposition, "followed")
                 self.assertIn("adapter boundary recommendation", history[0].worker_reason)
 
+    def test_requirements_worker_skips_unneeded_consultation_routing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with create_runtime(":memory:") as runtime:
+                task = runtime.orchestrator.create_task(
+                    task_id="requirements-no-consult",
+                    objective="Define requirements for a document headed Sakhile.",
+                    acceptance_criteria=["Sakhile is the primary heading."],
+                    role="requirements-analyst",
+                    request_context="Original user request: Create a document headed Sakhile.",
+                )
+                class FakeProviders:
+                    def complete(self, messages, **kwargs):
+                        return ProviderResponse(
+                            "fake", "fake-model",
+                            '{"summary":"Requirements are explicit: create a document with Sakhile as its primary heading.",'
+                            '"edits":[],"blockers":[]}',
+                        )
+                runtime.providers = FakeProviders()
+                def unexpected_consult(*args, **kwargs):
+                    raise AssertionError("Routine requirements analysis must not consult another model.")
+                runtime.consult_for_task = unexpected_consult
+                runtime.register_model_worker(
+                    worker_id="requirements-worker", role="requirements-analyst",
+                    workspace_factory=lambda item: Workspace("workspace-" + item.task_id, root),
+                )
+                outcome = runtime.orchestrator.dispatch(task.task.task_id)
+                self.assertEqual(outcome.state, TaskState.COMPLETED)
+                self.assertEqual(outcome.result.blockers, ())
+
+    def test_analysis_and_binary_artifact_tasks_defer_to_executable_qa(self):
+        class NoModelReview:
+            def review(self, task, result):
+                raise AssertionError("Analysis-only and binary-artifact tasks must use executable QA.")
+
+        with create_runtime(":memory:") as runtime:
+            definitions = (
+                ("requirements-analyst", WorkerResult(
+                    WorkerResultStatus.COMPLETED, "Requirements recorded."
+                )),
+                ("builder", WorkerResult(
+                    WorkerResultStatus.COMPLETED, "Document created.",
+                    changed_files=("Sakhile_Document.docx",),
+                )),
+                ("qa-engineer", WorkerResult(
+                    WorkerResultStatus.COMPLETED, "QA delegated to the controller."
+                )),
+            )
+            task_ids = []
+            for index, (role, result) in enumerate(definitions):
+                task_id = "artifact-plan-" + str(index)
+                runtime.orchestrator.create_task(
+                    task_id=task_id,
+                    objective="Create and validate a Word document.",
+                    acceptance_criteria=["The document has a valid package and heading."],
+                    role=role,
+                    request_context="Original user request: Create a Word document.",
+                )
+                runtime.orchestrator.register_worker(
+                    worker_id="worker-" + str(index),
+                    role=role,
+                    handler=lambda task, value=result: value,
+                )
+                task_ids.append(task_id)
+            outcomes = runtime.execute_plan_with_qa(task_ids, NoModelReview())
+        self.assertEqual(
+            [item["qa"]["status"] for item in outcomes],
+            ["not_applicable", "not_applicable", "not_applicable"],
+        )
+
     def test_qa_report_automatically_assesses_consultation_outcome(self):
         with create_runtime(":memory:") as runtime:
             consultation = ConsultationRecord(
@@ -496,3 +597,5 @@ class RuntimeCompositionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

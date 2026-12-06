@@ -88,10 +88,12 @@ def build_docker_command(
         "--cpus", limits.cpus,
         "--user", "10001:10001",
         "--tmpfs", f"/tmp:rw,noexec,nosuid,size={limits.tmpfs_size}",
-        "--mount", f"type=bind,src={root},dst=/workspace,rw",
+        "--mount", f"type=bind,src={root},dst=/workspace",
         "--workdir", "/workspace",
         "--env", "HOME=/tmp",
         "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         image,
         *tuple(argv),
     )
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

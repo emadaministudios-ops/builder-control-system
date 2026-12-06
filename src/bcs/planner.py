@@ -48,7 +48,7 @@ class TaskPlanner:
         provider_id: str | None = None,
         max_steps: int = 30,
         max_criteria_per_step: int = 20,
-        max_tokens: int = 6000,
+        max_tokens: int = 2048,
     ) -> None:
         if not 1 <= max_steps <= 100:
             raise ValueError("max_steps must be between 1 and 100.")
@@ -113,6 +113,8 @@ class TaskPlanner:
                 raise PlanningError("Plan contains an unsupported specialist role.")
             if not isinstance(sub_objective, str) or not sub_objective.strip() or len(sub_objective) > 4000:
                 raise PlanningError("Each plan step needs a bounded, specific objective.")
+            if sub_objective.strip().casefold() in {"specific work", "todo", "tbd", "implement the feature"}:
+                raise PlanningError("Planner copied a schema placeholder instead of planning the user's objective.")
             raw_criteria = item["acceptance_criteria"]
             if (
                 not isinstance(raw_criteria, list)
@@ -120,6 +122,8 @@ class TaskPlanner:
                 or any(not isinstance(value, str) or not value.strip() or len(value) > 1000 for value in raw_criteria)
             ):
                 raise PlanningError("Each plan step needs explicit acceptance criteria.")
+            if any(value.strip().casefold().rstrip(".:; ") in {"observable result", "success criteria", "it works", "done"} for value in raw_criteria):
+                raise PlanningError("Planner copied placeholder acceptance criteria instead of defining observable outcomes.")
             dependencies = item["depends_on"]
             if (
                 not isinstance(dependencies, list)
@@ -137,16 +141,57 @@ class TaskPlanner:
                 acceptance_criteria=tuple(value.strip() for value in raw_criteria),
                 depends_on=tuple(dependencies),
             ))
+        # Every build receives a QA task, even if the model forgets to propose one.
+        qa_indexes = [
+            index for index, item in enumerate(steps)
+            if item.role == "qa-engineer"
+        ]
+        if not qa_indexes:
+            if len(steps) >= self.max_steps:
+                raise PlanningError("Plan has no room for the required QA step.")
+            qa_step_id = "qa-review"
+            suffix = 2
+            while qa_step_id in seen:
+                qa_step_id = f"qa-review-{suffix}"
+                suffix += 1
+            qa_criteria = criteria or (
+                "Review every completed deliverable, identify unverified claims, and report blockers.",
+            )
+            if len(qa_criteria) > self.max_criteria_per_step:
+                raise PlanningError("Original acceptance criteria exceed the QA step limit.")
+            steps.append(PlanStep(
+                step_id=qa_step_id,
+                role="qa-engineer",
+                objective="Verify the completed work against the user's acceptance criteria and report evidence, failures, and blockers.",
+                acceptance_criteria=tuple(qa_criteria),
+                depends_on=tuple(item.step_id for item in steps),
+            ))
+            qa_indexes = [len(steps) - 1]
+
         plan_steps = tuple(steps)
-        order = self._topological_order(plan_steps)
-        # A plan must preserve the user-level acceptance criteria in its work.
+        # Preserve every original user criterion even when the model paraphrases it.
         planned_text = " ".join(
             [*(step.objective for step in plan_steps),
              *(criterion for step in plan_steps for criterion in step.acceptance_criteria)]
         ).casefold()
         missing = [criterion for criterion in criteria if criterion.casefold() not in planned_text]
         if missing:
-            raise PlanningError("Plan omitted one or more original acceptance criteria.")
+            qa_index = qa_indexes[-1]
+            qa_step = steps[qa_index]
+            merged_criteria = tuple(dict.fromkeys((*qa_step.acceptance_criteria, *missing)))
+            if len(merged_criteria) > self.max_criteria_per_step:
+                raise PlanningError(
+                    "The QA step cannot hold all original acceptance criteria."
+                )
+            steps[qa_index] = PlanStep(
+                step_id=qa_step.step_id,
+                role=qa_step.role,
+                objective=qa_step.objective,
+                acceptance_criteria=merged_criteria,
+                depends_on=qa_step.depends_on,
+            )
+            plan_steps = tuple(steps)
+        order = self._topological_order(plan_steps)
         return TaskPlan(objective, criteria, plan_steps, order)
 
     def plan(
@@ -180,12 +225,16 @@ class TaskPlanner:
                             "Break the user's objective into the smallest useful specialist work units. "
                             "Parallelize only genuinely independent tasks. Add explicit depends_on edges "
                             "when a task needs another task's output. Preserve every user constraint. "
+                            "Copy every original acceptance criterion verbatim into the QA step. "
                             "Do not add unrelated scope. Return JSON only with exactly this schema: "
                             "{\"steps\":[{\"step_id\":\"requirements\",\"role\":\"requirements-analyst\","
                             "\"objective\":\"specific work\",\"acceptance_criteria\":[\"observable result\"],"
                             "\"depends_on\":[]}]}. Each step must have 1-20 acceptance criteria. "
                             "Use only allowed_roles supplied by the user message. Include QA as a distinct "
-                            "step after implementation, and documentation only when relevant."
+                            "step after implementation, and documentation only when relevant. The JSON schema "
+                            "example values are placeholders, NOT valid output: never copy phrases such as "
+                            "'specific work' or 'observable result'. Every objective and criterion must name "
+                            "concrete work and outcomes derived from the actual user request."
                         ),
                     },
                     {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
@@ -193,10 +242,46 @@ class TaskPlanner:
                 provider_id=self.provider_id,
                 temperature=0.1,
                 max_tokens=self.max_tokens,
+                json_mode=True,
             )
         except ProviderError:
             raise
-        return self._validate(response.content, objective.strip(), criteria)
+        try:
+            return self._validate(response.content, objective.strip(), criteria)
+        except PlanningError as first_error:
+            correction = self.providers.complete(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are BRAIN. Correct the supplied invalid plan. Return JSON only "
+                            "with exactly one top-level steps array. Each step must contain exactly "
+                            "step_id, role, objective, acceptance_criteria, and depends_on. Use only "
+                            "the allowed roles, valid acyclic dependencies, and include QA after "
+                            "implementation. Preserve the original user objective and criteria. Do not "
+                            "copy schema examples or placeholder text; write concrete task objectives "
+                            "and measurable outcomes derived from the request."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps({
+                            "objective": objective.strip(),
+                            "acceptance_criteria": list(criteria),
+                            "allowed_roles": sorted(_ALLOWED_ROLES),
+                            "validation_error": str(first_error)[:240],
+                            "previous_response": response.content[:12000],
+                        }, ensure_ascii=False),
+                    },
+                ],
+                provider_id=self.provider_id,
+                temperature=0.0,
+                max_tokens=self.max_tokens,
+                json_mode=True,
+            )
+            return self._validate(correction.content, objective.strip(), criteria)
 
 
 __all__ = ["PlanStep", "TaskPlan", "PlanningError", "TaskPlanner"]
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

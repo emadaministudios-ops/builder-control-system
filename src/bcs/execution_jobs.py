@@ -7,9 +7,26 @@ Task/workspace idempotency and operator review remain important.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 import threading
 import time
 from uuid import uuid4
+
+
+def _safe_failure_summary(exc: Exception) -> str:
+    """Return an actionable bounded error without exposing common credential forms."""
+    message = str(exc).strip() or "No additional diagnostic was provided."
+    message = re.sub(
+        r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+",
+        "Bearer [redacted]",
+        message,
+    )
+    message = re.sub(
+        r"(?i)\b(api[_-]?key|token|secret|password)\b(\s*[:=]\s*)[^\s,;]+",
+        r"\1\2[redacted]",
+        message,
+    )
+    return f"{type(exc).__name__}: {message[:1200]}"
 
 
 class ExecutionJobService:
@@ -131,7 +148,7 @@ class ExecutionJobService:
             self.store.fail_execution_job(
                 job_id=job["job_id"], worker_id=self.worker_id,
                 attempt=job["attempt"],
-                error=f"{type(exc).__name__}: execution failed; inspect task history.",
+                error=_safe_failure_summary(exc),
                 now=datetime.now(timezone.utc),
             )
         finally:
@@ -150,3 +167,5 @@ class ExecutionJobService:
 
 
 __all__ = ["ExecutionJobService"]
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

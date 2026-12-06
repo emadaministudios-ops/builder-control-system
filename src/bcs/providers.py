@@ -85,12 +85,89 @@ class OpenAICompatibleProvider:
             normalized.append({"role": role, "content": content})
         return normalized
 
+    def _complete_ollama(
+        self, messages: list[dict[str, str]], *, temperature: float, max_tokens: int,
+        json_mode: bool = False,
+    ) -> ProviderResponse:
+        """Use Ollama's native chat API so Qwen models can disable thinking."""
+        base_url = self.config.base_url.rstrip("/")
+        if base_url.endswith("/v1"):
+            base_url = base_url[:-3]
+        payload_data = {
+            "model": self.config.model,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "keep_alive": (
+                0
+                if self.config.provider_id == "ollama-planner"
+                and self.config.model != os.environ.get("BCS_OLLAMA_MODEL")
+                else "5m"
+            ),
+            "options": {
+                "temperature": temperature,
+                "num_predict": max_tokens,
+            },
+        }
+        if json_mode:
+            payload_data["format"] = "json"
+        payload = json.dumps(
+            payload_data, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            base_url + "/api/chat",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Connection": "close",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=self.config.timeout_seconds
+            ) as response:
+                raw = response.read(self.config.max_response_bytes + 1)
+        except urllib.error.HTTPError as exc:
+            status_code = exc.code
+            exc.close()
+            raise ProviderError(f"Model provider returned HTTP {status_code}.") from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise ProviderError("Could not reach the configured model provider.") from None
+
+        if len(raw) > self.config.max_response_bytes:
+            raise ProviderError("Model provider response exceeded the configured size limit.")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            content = data["message"]["content"]
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("Empty model response.")
+            prompt_tokens = data.get("prompt_eval_count")
+            completion_tokens = data.get("eval_count")
+            usage = None
+            if isinstance(prompt_tokens, int) and isinstance(completion_tokens, int):
+                usage = {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                }
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            raise ProviderError("Model provider returned an invalid chat response.") from None
+
+        return ProviderResponse(
+            provider_id=self.config.provider_id,
+            model=str(data.get("model") or self.config.model),
+            content=content,
+            usage=usage,
+        )
+
     def complete(
         self,
         messages,
         *,
         temperature: float = 0.2,
         max_tokens: int = 1024,
+        json_mode: bool = False,
     ) -> ProviderResponse:
         normalized = self._validate_messages(messages)
         if (
@@ -101,6 +178,14 @@ class OpenAICompatibleProvider:
             raise ValueError("Temperature must be between 0 and 2.")
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= 32768:
             raise ValueError("max_tokens must be between 1 and 32768.")
+        if not isinstance(json_mode, bool):
+            raise ValueError("json_mode must be a boolean.")
+
+        if self.config.provider_id == "ollama" or self.config.provider_id.startswith("ollama-"):
+            return self._complete_ollama(
+                normalized, temperature=temperature, max_tokens=max_tokens,
+                json_mode=json_mode,
+            )
 
         payload_data = {
             "model": self.config.model,
@@ -115,6 +200,8 @@ class OpenAICompatibleProvider:
         else:
             payload_data["temperature"] = temperature
             payload_data["max_tokens"] = max_tokens
+        if json_mode:
+            payload_data["response_format"] = {"type": "json_object"}
         payload = json.dumps(
             payload_data, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
@@ -187,7 +274,8 @@ class ProviderRegistry:
         return self._default_provider_id
 
     def complete(self, messages, *, provider_id: str | None = None,
-                 temperature: float = 0.2, max_tokens: int = 1024) -> ProviderResponse:
+                 temperature: float = 0.2, max_tokens: int = 1024,
+                 json_mode: bool = False) -> ProviderResponse:
         """Try the selected provider first, then independent registered backups.
 
         Only provider request failures trigger failover. Input validation and
@@ -206,7 +294,8 @@ class ProviderRegistry:
         for candidate in order:
             try:
                 return self._providers[candidate].complete(
-                    messages, temperature=temperature, max_tokens=max_tokens
+                    messages, temperature=temperature, max_tokens=max_tokens,
+                    json_mode=json_mode,
                 )
             except ProviderError as exc:
                 # ProviderError messages are deliberately sanitized by adapters.
@@ -227,6 +316,22 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
                 "BCS_OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"
             ),
             model=ollama_model,
+            timeout_seconds=float(os.environ.get("BCS_OLLAMA_TIMEOUT_SECONDS", "300")),
+        ))
+
+    planner_model = os.environ.get("BCS_OLLAMA_PLANNER_MODEL")
+    if planner_model:
+        configs.append(ProviderConfig(
+            provider_id="ollama-planner",
+            base_url=os.environ.get(
+                "BCS_OLLAMA_PLANNER_BASE_URL",
+                os.environ.get("BCS_OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"),
+            ),
+            model=planner_model,
+            timeout_seconds=float(os.environ.get(
+                "BCS_OLLAMA_PLANNER_TIMEOUT_SECONDS",
+                os.environ.get("BCS_OLLAMA_TIMEOUT_SECONDS", "180"),
+            )),
         ))
 
     cloud_model = os.environ.get("BCS_CLOUD_MODEL")
@@ -279,3 +384,5 @@ __all__ = [
     "OpenAICompatibleProvider", "ProviderRegistry",
     "provider_configs_from_environment",
 ]
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

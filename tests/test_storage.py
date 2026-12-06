@@ -21,7 +21,8 @@ class SQLiteOrchestrationStoreTests(unittest.TestCase):
     def record(self, state=TaskState.QUEUED):
         now = datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc)
         task = WorkerTask("task-1", "parent-1", "builder", "Build feature",
-                          ("Tests pass",), ("evidence:1",), 1)
+                          ("Tests pass",), ("evidence:1",), 1,
+                          request_context="Original user request: Build feature.")
         result = None if state == TaskState.QUEUED else WorkerResult(
             WorkerResultStatus.COMPLETED, "Finished", ("src/app.py",),
             ("evidence:2",), (),
@@ -92,9 +93,13 @@ class SQLiteOrchestrationStoreTests(unittest.TestCase):
             path = Path(folder) / "bcs.sqlite3"
             store = SQLiteOrchestrationStore(path)
             store.save_task(self.record())
-            raw = sqlite3.connect(path).execute(
-                "SELECT payload FROM orchestration_tasks"
-            ).fetchone()[0]
+            raw_connection = sqlite3.connect(path)
+            try:
+                raw = raw_connection.execute(
+                    "SELECT payload FROM orchestration_tasks"
+                ).fetchone()[0]
+            finally:
+                raw_connection.close()
             parsed = json.loads(raw)
             self.assertEqual(parsed["version"], 1)
             self.assertIn("task", parsed)
@@ -368,6 +373,26 @@ class SQLiteOrchestrationStoreTests(unittest.TestCase):
                 )
             store.close()
 
+    def test_build_request_job_can_be_queued_before_planning(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "jobs.sqlite3")
+            now = datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc)
+            job = store.enqueue_execution_job(
+                job_id="job-build-request",
+                task_ids=(),
+                requested_by="owner",
+                now=now,
+                job_type="build_request",
+                metadata={
+                    "objective": "Create a downloadable PDF artifact.",
+                    "acceptance_criteria": ["PDF exists", "PDF contains source"],
+                },
+            )
+            self.assertEqual(job["state"], "queued")
+            self.assertEqual(job["task_ids"], ())
+            self.assertEqual(job["metadata"]["objective"], "Create a downloadable PDF artifact.")
+            store.close()
+
     def test_memory_database_supported(self):
         with SQLiteOrchestrationStore(":memory:") as store:
             store.save_task(self.record())
@@ -376,3 +401,5 @@ class SQLiteOrchestrationStoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]

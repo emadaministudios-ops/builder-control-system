@@ -11,17 +11,18 @@ from bcs.planner import PlanningError, TaskPlanner
 
 class FakeProviders:
     def __init__(self, content):
-        self.content = content
+        self.content = list(content) if isinstance(content, list) else [content]
         self.calls = []
 
     def complete(self, messages, **kwargs):
         self.calls.append((messages, kwargs))
+        content = self.content.pop(0) if len(self.content) > 1 else self.content[0]
         class Response:
             provider_id = "fake"
             model = "fake-model"
             def __init__(self, content):
                 self.content = content
-        return Response(self.content)
+        return Response(content)
 
 
 def step(step_id, role, objective, criterion, depends_on=()):
@@ -49,8 +50,9 @@ class TaskPlannerTests(unittest.TestCase):
             "Fix the modal and API.",
             ["Modal closes after selection."],
         )
-        self.assertEqual(plan.execution_order, ("api", "design", "implement"))
+        self.assertEqual(plan.execution_order, ("api", "design", "implement", "qa-review"))
         self.assertEqual(plan.steps[0].step_id, "implement")
+        self.assertEqual(plan.steps[-1].role, "qa-engineer")
 
     def test_rejects_dependency_cycle(self):
         planner, _ = self.planner([
@@ -74,12 +76,36 @@ class TaskPlannerTests(unittest.TestCase):
         with self.assertRaises(PlanningError):
             planner.plan("Build feature.")
 
-    def test_rejects_plan_that_drops_original_acceptance_criterion(self):
+    def test_adds_qa_step_when_model_omits_it_and_preserves_original_criteria(self):
         planner, _ = self.planner([
             step("first", "builder", "Build feature.", "Something else works."),
         ])
+        plan = planner.plan("Build feature.", ["The login flow remains intact."])
+        qa_step = next(item for item in plan.steps if item.role == "qa-engineer")
+        self.assertIn("The login flow remains intact.", qa_step.acceptance_criteria)
+        self.assertEqual(qa_step.depends_on, ("first",))
+        self.assertEqual(plan.execution_order[-1], qa_step.step_id)
+
+    def test_preserves_original_acceptance_criteria_in_qa_step(self):
+        planner, providers = self.planner([
+            step("implement", "builder", "Build feature.", "The feature is implemented."),
+            step("verify", "qa-engineer", "Review the implementation.", "Review findings are recorded.", ("implement",)),
+        ])
+        plan = planner.plan(
+            "Build feature.",
+            ["The login flow remains intact.", "No external dependencies are added."],
+        )
+        qa_step = next(item for item in plan.steps if item.role == "qa-engineer")
+        self.assertIn("The login flow remains intact.", qa_step.acceptance_criteria)
+        self.assertIn("No external dependencies are added.", qa_step.acceptance_criteria)
+        self.assertTrue(any(kwargs.get("json_mode") for _, kwargs in providers.calls))
+
+    def test_rejects_schema_placeholder_objective_and_criteria(self):
+        planner, _ = self.planner([
+            step("requirements", "requirements-analyst", "specific work", "observable result."),
+        ])
         with self.assertRaises(PlanningError):
-            planner.plan("Build feature.", ["The login flow remains intact."])
+            planner.plan("Build a calculator with four arithmetic functions.")
 
     def test_rejects_duplicate_step_ids(self):
         planner, _ = self.planner([
@@ -95,6 +121,20 @@ class TaskPlannerTests(unittest.TestCase):
         with self.assertRaises(PlanningError):
             planner.plan("Build feature.")
 
+    def test_retries_once_after_invalid_planner_json(self):
+        valid = json.dumps({"steps": [
+            step("implement", "builder", "Build the requested feature.", "Feature works.")
+        ]})
+        providers = FakeProviders(["not json", valid])
+        planner = TaskPlanner(providers=providers)
+        plan = planner.plan("Build feature.")
+        self.assertEqual(plan.steps[0].step_id, "implement")
+        self.assertEqual(len(providers.calls), 2)
+        self.assertIn("previous_response", providers.calls[1][0][1]["content"])
+        self.assertTrue(providers.calls[1][1]["json_mode"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
+[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]
