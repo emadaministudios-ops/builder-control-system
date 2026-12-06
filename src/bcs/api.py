@@ -1,3 +1,4 @@
+"""Authenticated FastAPI control plane for BCS.
 
 Run with: uvicorn bcs.api:create_app --factory
 """
