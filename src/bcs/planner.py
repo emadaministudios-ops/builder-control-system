@@ -91,8 +91,10 @@ class TaskPlanner:
             data = json.loads(raw)
         except (TypeError, json.JSONDecodeError) as exc:
             raise PlanningError("Planner response was not valid JSON.") from exc
-        if not isinstance(data, dict) or set(data) != {"steps"}:
-            raise PlanningError("Planner response must contain exactly one steps array.")
+        if not isinstance(data, dict) or "steps" not in data:
+            raise PlanningError("Planner response is missing the required steps array.")
+        if set(data) != {"steps"}:
+            raise PlanningError("Planner response contains unsupported top-level fields.")
         items = data["steps"]
         if not isinstance(items, list) or not 1 <= len(items) <= self.max_steps:
             raise PlanningError("Plan must contain between 1 and the configured maximum number of steps.")
@@ -279,7 +281,45 @@ class TaskPlanner:
                 max_tokens=self.max_tokens,
                 json_mode=True,
             )
-            return self._validate(correction.content, objective.strip(), criteria)
+            try:
+                return self._validate(correction.content, objective.strip(), criteria)
+            except PlanningError as second_error:
+                # Only recover from a missing top-level plan envelope. Semantic
+                # validation failures (unsafe roles, bad dependencies, cycles,
+                # placeholder work, etc.) must remain hard failures.
+                if str(second_error) != "Planner response is missing the required steps array.":
+                    raise
+                # A bounded deterministic fallback keeps the build queue usable
+                # when both model attempts omit the required plan envelope. It does
+                # not invent scope: the builder receives the original objective,
+                # and the QA step retains the original acceptance criteria.
+                if len(criteria) > self.max_criteria_per_step:
+                    raise PlanningError(
+                        "Planner retries failed and the request has too many acceptance criteria "
+                        "for the deterministic fallback."
+                    ) from second_error
+                if len(objective.strip()) > 3500:
+                    raise PlanningError(
+                        "Planner retries failed and the request is too long for the deterministic fallback."
+                    ) from second_error
+                fallback = {
+                    "steps": [{
+                        "step_id": "implement-request",
+                        "role": "builder",
+                        "objective": "Implement the user's original request without adding scope: "
+                                     + objective.strip(),
+                        "acceptance_criteria": [
+                            "The requested implementation is present in the assigned workspace "
+                            "and can be independently checked by the QA specialist."
+                        ],
+                        "depends_on": [],
+                    }]
+                }
+                return self._validate(
+                    json.dumps(fallback, ensure_ascii=False),
+                    objective.strip(),
+                    criteria,
+                )
 
 
 __all__ = ["PlanStep", "TaskPlan", "PlanningError", "TaskPlanner"]
