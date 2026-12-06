@@ -357,6 +357,29 @@ class Orchestrator:
         )
         try:
             result = handler(dispatched_task)
+            # Transient model-provider outages are safe to retry once within the
+            # task's bounded attempt budget. Reuse the same isolated workspace;
+            # the worker still receives the incremented attempt number.
+            if (
+                isinstance(result, WorkerResult)
+                and result.status is WorkerResultStatus.ERROR
+                and "ProviderError" in result.summary
+                and dispatched_task.attempt < self._max_attempts
+            ):
+                dispatched_task = replace(
+                    dispatched_task, attempt=dispatched_task.attempt + 1
+                )
+                with self._lock:
+                    retrying = TaskRecord(
+                        dispatched_task, TaskState.RUNNING, worker_id,
+                        created_at=record.created_at,
+                        updated_at=datetime.now(timezone.utc),
+                    )
+                    proposed = dict(self._tasks)
+                    proposed[task_id] = retrying
+                    self._persist_state(proposed.values())
+                    self._tasks = proposed
+                result = handler(dispatched_task)
             if not isinstance(result, WorkerResult) or not isinstance(
                 result.status, WorkerResultStatus
             ):
@@ -399,7 +422,7 @@ class Orchestrator:
         }[result.status]
         with self._lock:
             updated = TaskRecord(
-                record.task, state, worker_id, result,
+                dispatched_task, state, worker_id, result,
                 record.created_at, datetime.now(timezone.utc),
             )
             proposed = dict(self._tasks)

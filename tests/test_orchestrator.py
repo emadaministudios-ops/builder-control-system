@@ -38,6 +38,28 @@ class OrchestratorTests(unittest.TestCase):
         o=Orchestrator(); tid=o.ingest_qa_report(self.report())[0]
         o.register_worker(worker_id="w1",role="frontend-developer",handler=lambda _:{"status":"completed"})
         self.assertEqual(o.dispatch(tid).state,TaskState.FAILED)
+    def test_provider_error_is_retried_once_with_incremented_attempt(self):
+        o = Orchestrator(max_attempts=2)
+        tid = o.ingest_qa_report(self.report())[0]
+        seen = []
+
+        def flaky_provider(task):
+            seen.append(task.attempt)
+            if task.attempt == 1:
+                return WorkerResult(
+                    WorkerResultStatus.ERROR,
+                    "Model worker failed: ProviderError: Could not reach provider.",
+                )
+            return WorkerResult(WorkerResultStatus.COMPLETED, "Recovered after provider retry.")
+
+        o.register_worker(
+            worker_id="w1", role="frontend-developer", handler=flaky_provider,
+        )
+        outcome = o.dispatch(tid)
+        self.assertEqual(outcome.state, TaskState.COMPLETED)
+        self.assertEqual(seen, [1, 2])
+        self.assertEqual(o.get_task(tid).task.attempt, 2)
+
     def test_retry_budget_is_bounded(self):
         o=Orchestrator(max_attempts=2); tid=o.ingest_qa_report(self.report())[0]
         o.register_worker(worker_id="w1",role="frontend-developer",
