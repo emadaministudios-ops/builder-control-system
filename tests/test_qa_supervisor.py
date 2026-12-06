@@ -1,4 +1,5 @@
 """Tests for three-pass model-assisted QA supervision."""
+import json
 import sys
 import tempfile
 import unittest
@@ -87,6 +88,35 @@ class QASupervisorTests(unittest.TestCase):
         audit_input = providers.calls[2][0][1]["content"]
         self.assertIn("src/modal.tsx", audit_input)
         self.assertNotIn("export function Modal()", audit_input)
+        critique_prompt = providers.calls[1][0][0]["content"]
+        audit_prompt = providers.calls[2][0][0]["content"]
+        self.assertIn("You have not executed code", critique_prompt)
+        self.assertIn("require explicit execution output", audit_prompt)
+
+    def test_controller_static_checks_distinguish_valid_comments_from_syntax_errors(self):
+        (self.root / "src" / "valid.py").write_text(
+            "assert True  # an inline comment after an assertion is valid Python\n"
+        )
+        (self.root / "src" / "invalid.py").write_text(
+            "def broken(:\n    pass\n"
+        )
+        result = WorkerResult(
+            WorkerResultStatus.COMPLETED,
+            "Added Python files.",
+            changed_files=("src/valid.py", "src/invalid.py"),
+        )
+        providers = FakeProviders(self.responses("[]"))
+        supervisor = QASupervisor(providers=providers, gateway_factory=self.gateway)
+        supervisor.review(self.task, result)
+        review_input = json.loads(providers.calls[1][0][1]["content"])
+        checks = {
+            item["path"]: item
+            for item in review_input["controller_static_checks"]
+        }
+        self.assertEqual(checks["src/valid.py"]["status"], "passed")
+        self.assertIn("AST parsing succeeded", checks["src/valid.py"]["details"])
+        self.assertEqual(checks["src/invalid.py"]["status"], "failed")
+        self.assertIn("SyntaxError at line", checks["src/invalid.py"]["details"])
 
     def test_no_findings_means_ready_for_tests_not_passed(self):
         providers = FakeProviders(self.responses("[]"))
