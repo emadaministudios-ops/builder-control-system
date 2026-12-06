@@ -287,9 +287,23 @@ class ProviderRegistry:
         if selected not in self._providers:
             raise ProviderError("Requested model provider is not registered.")
 
-        order = [selected] + [
-            item for item in self._providers if item != selected
-        ]
+        selected_config = getattr(self._providers[selected], "config", None)
+        order = [selected]
+        for candidate, provider in self._providers.items():
+            if candidate == selected:
+                continue
+            candidate_config = getattr(provider, "config", None)
+            if selected_config is not None and candidate_config is not None:
+                same_endpoint = (
+                    selected_config.base_url.rstrip("/")
+                    == candidate_config.base_url.rstrip("/")
+                )
+                if same_endpoint and selected_config.model == candidate_config.model:
+                    # Different IDs pointing at the same model endpoint are not
+                    # independent backups. Retrying the same local model after a
+                    # timeout can waste another full provider timeout window.
+                    continue
+            order.append(candidate)
         failures = []
         for candidate in order:
             try:

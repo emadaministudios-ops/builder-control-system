@@ -8,7 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from bcs.providers import (
-    OpenAICompatibleProvider, ProviderConfig, ProviderError,
+    OpenAICompatibleProvider, ProviderConfig, ProviderError, ProviderResponse,
     ProviderRegistry, provider_configs_from_environment,
 )
 
@@ -310,6 +310,50 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         self.assertEqual(result.provider_id, "gemini")
         self.assertEqual(result.content, "Backup response")
         self.assertEqual(primary.calls, 1)
+        self.assertEqual(backup.calls, 1)
+
+    def test_registry_skips_duplicate_endpoint_and_model_as_backup(self):
+        class FakeProvider:
+            def __init__(self, result=None, error=None):
+                self.result = result
+                self.error = error
+                self.calls = 0
+
+            def complete(self, messages, **kwargs):
+                self.calls += 1
+                if self.error:
+                    raise self.error
+                return self.result
+
+        registry = ProviderRegistry(default_provider_id="ollama")
+        registry.register(ProviderConfig(
+            "ollama", "http://127.0.0.1:11434/v1", "llama3.1:8b",
+        ))
+        registry.register(ProviderConfig(
+            "ollama-planner", "http://127.0.0.1:11434/v1/", "llama3.1:8b",
+        ))
+        registry.register(ProviderConfig(
+            "groq", "https://api.groq.com/openai/v1", "backup-model",
+        ))
+        primary = FakeProvider(error=ProviderError("Provider timeout."))
+        primary.config = registry._providers["ollama"].config
+        duplicate = FakeProvider(result=ProviderResponse(
+            "ollama-planner", "llama3.1:8b", "Duplicate endpoint response",
+        ))
+        duplicate.config = registry._providers["ollama-planner"].config
+        backup = FakeProvider(result=ProviderResponse(
+            "groq", "backup-model", "Independent backup response",
+        ))
+        backup.config = registry._providers["groq"].config
+        registry._providers["ollama"] = primary
+        registry._providers["ollama-planner"] = duplicate
+        registry._providers["groq"] = backup
+
+        result = registry.complete([{"role": "user", "content": "Build this."}])
+        self.assertEqual(result.provider_id, "groq")
+        self.assertEqual(result.content, "Independent backup response")
+        self.assertEqual(primary.calls, 1)
+        self.assertEqual(duplicate.calls, 0)
         self.assertEqual(backup.calls, 1)
 
     def test_registry_reports_all_provider_failures_without_secrets(self):
