@@ -44,6 +44,7 @@ class DockerSandboxExecutor:
         image: str,
         allowed_images: frozenset[str],
         limits: SandboxLimits = SandboxLimits(),
+        read_only_workspace: bool = True,
         popen_factory: Callable = subprocess.Popen,
         cleanup_runner: Callable = subprocess.run,
     ) -> None:
@@ -57,6 +58,7 @@ class DockerSandboxExecutor:
         self._docker = docker_executable
         self._image = image
         self._limits = limits
+        self._read_only_workspace = read_only_workspace
         self._popen = popen_factory
         self._cleanup_runner = cleanup_runner
 
@@ -76,6 +78,7 @@ class DockerSandboxExecutor:
         arguments = {
             "argv": list(argv),
             "image": self._image,
+            "read_only_workspace": self._read_only_workspace,
             "limits": {
                 "memory": self._limits.memory, "cpus": self._limits.cpus,
                 "pids": self._limits.pids, "tmpfs_size": self._limits.tmpfs_size,
@@ -123,6 +126,7 @@ class DockerSandboxExecutor:
                 container_name=container_name,
                 argv=argv,
                 limits=self._limits,
+                read_only_workspace=self._read_only_workspace,
             )
         except (SandboxConfigError, TypeError, ValueError) as exc:
             return ExecutionResult("error", str(exc))
