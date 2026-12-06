@@ -18,17 +18,17 @@ This replaces the original design-only assessment. The source modules and tests 
 | Source review and repair | Controller-owned review cycles, one bounded schema-correction retry per pass, and bounded repair tasks | Two independent source-review cycles passed on the integrated calculator build; source review remains separate from executable tests |
 | Executable QA | Allowlisted controller-owned Docker profiles, network-disabled container, read-only source mount, captured evidence | End-to-end integrated build passed controller-owned Docker QA against the exact integration commit |
 | Evidence and history | Persisted QA assessments, execution evidence, integration history and job outcomes | Implemented in the local SQLite adapter |
-| Execution-job recovery | Expiring job leases, heartbeat ownership, persisted planned task IDs | Expired jobs can be reclaimed; planned task IDs now survive process restart and are resumed without replanning |
+| Execution-job recovery | Expiring job leases, heartbeat ownership, persisted planned task IDs, inspected workspace recovery | Planned IDs survive restart; interrupted tasks auto-retry only when the workspace is missing or clean and has no commits ahead of the base branch. Dirty, orphaned, committed, or uncertain workspaces are preserved for inspection |
 | Dashboard | Task/job status, approvals, integration history, downloadable artifacts and previous-task library | Implemented; JavaScript syntax check passes |
 | Provider routing | Preferred cloud provider, ordered fallback, local Ollama provider, separate planner provider | Implemented; local failover verified; Groq currently responds HTTP 403 |
 | Cloud service | Railway development API is deployed and its public health endpoint returns HTTP 200 | Control API is online, but not a complete remote build runner |
 
 ## Verified results
 
-- Current clean full repository test run: **309 tests passed, 1 skipped** (41.205 seconds).
+- Current clean full repository test run: **316 tests passed, 1 skipped** (48.891 seconds).
 - Focused provider/runtime regression suite: **42 tests passed**.
 - Python source compilation, dashboard JavaScript syntax, and `git diff --check` passed.
-- Docker QA executed the updated repository test suite in an isolated container with network disabled and a read-only source mount: **309 tests passed**.
+- Docker QA executed the updated repository test suite in an isolated container with network disabled and a read-only source mount: **316 tests passed**.
 - Local Ollama provider returned a valid response; the provider registry correctly fell back from Groq to Ollama.
 - The lightweight Qwen 3.5 0.8B model produced a valid dependency plan. The launcher uses Qwen 3.5 0.8B for planning and Qwen 3.5 4B for specialist work; specialist concurrency is limited to one on the 8 GB development machine. The validation run used 0.8B for the remaining QA review to avoid 4B latency.
 - Local BCS end-to-end calculator build completed through source review, isolated Git integration and Docker QA. Integration commit: `af10c44aef8c17f61b84fcef241f0e97c6d104fd`; Docker QA run: `qa_f659c1f491a248ddba85398c9691ea7f`; executed Python unit-test profile exited `0`.
@@ -55,9 +55,9 @@ This replaces the original design-only assessment. The source modules and tests 
 ## Next completion sequence
 
 1. **Completed 2026-12-06:** confirmed the launcher loads the configured providers and single-concurrency setting, restarted the local API, and verified health `ok` plus dashboard HTTP 200. The API health field still reports `configuration_present_runner_unverified` because runner verification is not persisted across runtime processes; the isolated build itself has a recorded Docker QA pass.
-2. Continue hardening automatic build-job recovery: planned task IDs now persist under the active execution lease and are reused after reclaim. A crash during an active specialist task still fails closed as an unknown outcome; automatic workspace inspection/retry remains unresolved and must not blindly replay partially written work.
+2. **Implemented 2026-12-06:** on restart, inspect the controller-owned Git worktree before retrying an interrupted specialist task. Requeue only when the workspace is absent or clean with no commits ahead of `development`; increment the bounded task attempt. Preserve dirty, committed, orphaned, unknown, or exhausted work for manual inspection. No workspace is reset or discarded.
 3. Improve builder-specialist structured-response reliability; the architect produced all deliverables, but a separate builder subtask failed schema validation and was excluded from the successful integration.
-4. Keep running the clean host and Docker test suites after changes; latest result is 309 passed, 1 skipped on host and 309 passed in Docker.
+4. Keep running the clean host and Docker test suites after changes; latest result is 316 passed, 1 skipped on host and 316 passed in Docker.
 5. Resolve the Groq 403 through a valid provider credential or provider-side account access; keep Ollama as the fallback.
 6. Decide whether the Railway development service should become a full remote runner. That requires persistent Git/worktree storage and an approved executable QA runner, followed by an explicitly authorized deployment.
 7. Only after the above checks pass, prepare a release commit and verify the target branch; do not deploy without explicit release authorization.
