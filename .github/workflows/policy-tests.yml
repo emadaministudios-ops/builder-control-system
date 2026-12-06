@@ -8,6 +8,9 @@ on:
       - "src/bcs/**"
       - "dashboard/**"
       - "tests/**"
+      - "Dockerfile.qa"
+      - "requirements-qa.txt"
+      - "requirements.txt"
       - ".github/workflows/policy-tests.yml"
   pull_request:
     branches:
@@ -17,6 +20,9 @@ on:
       - "src/bcs/**"
       - "dashboard/**"
       - "tests/**"
+      - "Dockerfile.qa"
+      - "requirements-qa.txt"
+      - "requirements.txt"
       - ".github/workflows/policy-tests.yml"
 
 permissions:
@@ -38,3 +44,15 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Validate dashboard JavaScript
         run: node --check dashboard/app.js
+      - name: Build isolated QA image
+        run: docker build -f Dockerfile.qa -t bcs-qa-python:ci .
+      - name: Run full test suite in isolated QA container
+        run: |
+          docker run --rm \
+            --network none \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --mount type=bind,source="$PWD",target=/workspace,readonly \
+            --workdir /workspace \
+            bcs-qa-python:ci \
+            python -B -m pytest -p no:cacheprovider -q
