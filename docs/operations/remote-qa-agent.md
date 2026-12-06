@@ -10,6 +10,7 @@ BCS can keep its API/control plane on Railway while executing integration QA on 
 - Each check runs in the operator-selected, locally allowlisted image with network disabled, a read-only root filesystem, read-only workspace mount, dropped Linux capabilities, no-new-privileges, PID/memory/CPU limits, and a bounded timeout/output size.
 - Build execution automatically enqueues the exact integrated commit and all matching trusted QA profiles for remote execution; the ordinary Railway worker deliberately leaves integration_qa jobs queued.
 - The API rebuilds the QA report from the trusted server-side profile and observed process results. It does not accept a worker-supplied command or QA status.
+- For generated DOCX files, the API invokes only its fixed standard-library packaging script against the controller-owned worktree before integration; the remote agent then performs read-only DOCX integrity QA. The packager bounds input size, package entry count and expanded ZIP size.
 - Do not expose the Docker socket or enable a public TCP Docker endpoint.
 
 ## Railway environment
@@ -20,7 +21,27 @@ Configure these only after creating a dedicated worker token and storing its SHA
 - `BCS_QA_DOCKER_IMAGE=bcs-qa-python:3.14`
 - `BCS_QA_ALLOWED_IMAGES=bcs-qa-python:3.14`
 - `BCS_QA_ALLOWED_EXECUTABLES=python`
-- `BCS_QA_PROFILES_JSON={"python-unit-tests":[{"check_id":"pytest","name":"Python unit tests","argv":["python","-B","-m","pytest","-p","no:cacheprovider","-q"]}]}`
+- BCS_QA_PROFILES_JSON (configure both trusted profiles):
+
+```json
+{
+  "python-unit-tests": [
+    {
+      "check_id": "pytest",
+      "name": "Python unit tests",
+      "argv": ["python", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q"]
+    }
+  ],
+  "docx-integrity": [
+    {
+      "check_id": "docx-integrity",
+      "name": "DOCX integrity",
+      "argv": ["python", "/opt/bcs/qa_scripts/docx_integrity.py", "/workspace"]
+    }
+  ]
+}
+```
+
 
 The selected Docker image must exist on the local agent host. The same image name is allowlisted by the API and configured locally; Railway does not need a Docker daemon.
 
@@ -50,6 +71,6 @@ python scripts/bcs_remote_qa_agent.py
 
 The agent verifies Docker availability before polling. `/health` reports `remote_runner_waiting_for_agent` until the agent polls, and `remote_runner_ready` while a verified agent has checked in within the last 120 seconds. A successful poll proves connectivity, not that a QA job has passed; job results are recorded separately.
 
-## Current rollout boundary
+## Release boundary
 
-This bridge is implemented and locally tested, but it is not yet activated on Railway. Do not set the Railway feature flag until the dedicated worker token is securely installed on the host and its hash is configured on Railway. Do not merge the draft PR or deploy production as part of this development rollout.
+The remote bridge must be enabled only after the worker credential is installed and its digest is configured. Railway development is the first rollout target. Keep production separate until a production environment, provider credentials, release checks and production-specific data/backup policies have been verified.

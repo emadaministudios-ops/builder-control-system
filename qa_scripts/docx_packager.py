@@ -7,6 +7,10 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 
+MAX_DOCX_BYTES = 10 * 1024 * 1024
+MAX_PACKAGE_ENTRIES = 256
+MAX_PACKAGE_EXPANDED_BYTES = 50 * 1024 * 1024
+
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 DOC_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -20,8 +24,16 @@ def q(local: str) -> str:
 
 
 def package_raw_document(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("document path must be a regular, non-symlink file")
+    if path.stat().st_size > MAX_DOCX_BYTES:
+        raise ValueError("document input exceeds the 10 MiB size limit")
     try:
         with zipfile.ZipFile(path) as existing:
+            entries = existing.infolist()
+            if (len(entries) > MAX_PACKAGE_ENTRIES
+                or sum(item.file_size for item in entries) > MAX_PACKAGE_EXPANDED_BYTES):
+                raise ValueError("existing DOCX package exceeds safety limits")
             if existing.testzip() is None and "word/document.xml" in existing.namelist():
                 return False
     except zipfile.BadZipFile:
@@ -109,7 +121,20 @@ def package_raw_document(path: Path) -> bool:
 
 def main() -> int:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else "/workspace").resolve()
-    files = sorted(path for path in root.rglob("*.docx") if path.is_file())
+    if not root.is_dir():
+        print("FAIL: workspace root is not a directory", file=sys.stderr)
+        return 1
+    files = []
+    for path in root.rglob("*.docx"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            path.resolve(strict=True).relative_to(root)
+        except (OSError, ValueError):
+            print(f"FAIL: {path.name}: document path escaped workspace", file=sys.stderr)
+            return 1
+        files.append(path)
+    files.sort()
     if not files:
         print("FAIL: no .docx files were found", file=sys.stderr)
         return 1

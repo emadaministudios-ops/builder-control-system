@@ -16,6 +16,7 @@ import zipfile
 import json
 import re
 import subprocess
+import sys
 from typing import Any
 from uuid import uuid4
 
@@ -198,6 +199,27 @@ def _qa_profiles_from_environment() -> dict[str, tuple[dict[str, Any], ...]]:
             validated.append({"check_id": check_id, "name": name, "argv": tuple(argv)})
         profiles[profile_id] = tuple(validated)
     return profiles
+
+
+def _package_docx_workspace(workspace_root: Path) -> str:
+    """Run the fixed stdlib-only DOCX packager against a trusted BCS worktree."""
+    try:
+        root = Path(workspace_root).resolve(strict=True)
+        if not root.is_dir():
+            raise RuntimeError("The document workspace is not a directory.")
+        script = Path(__file__).resolve().parents[2] / "qa_scripts" / "docx_packager.py"
+        if not script.is_file():
+            raise RuntimeError("The trusted DOCX packager script is missing.")
+        result = subprocess.run(
+            [sys.executable, "-I", str(script), str(root)],
+            cwd=str(root), capture_output=True, text=True, timeout=60, shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("The trusted DOCX packaging operation could not execute.") from exc
+    output = (result.stdout + "\n" + result.stderr).strip()
+    if result.returncode != 0:
+        raise RuntimeError(output[-1000:] or "DOCX packaging failed without diagnostic output.")
+    return output[-1000:]
 
 
 def _bootstrap_persistent_project_repository(repository_root: Path) -> None:
@@ -432,6 +454,24 @@ def create_app(
                                 "reason": "A trusted Docker image is required to package DOCX artifacts.",
                             }
                             return outcomes
+                        if remote_qa_enabled:
+                            try:
+                                workspace = active_git_manager.workspace_for_task(record.task)
+                                workspace_root = Path(workspace.root).resolve(strict=True)
+                                workspace_root.relative_to(active_git_manager.worktree_root.resolve(strict=True))
+                                packaging_output = _package_docx_workspace(workspace_root)
+                                item["artifact_packaging"] = {
+                                    "status": "passed",
+                                    "details": packaging_output,
+                                    "execution": "trusted_stdlib_packager",
+                                }
+                            except (ValueError, RuntimeError, OSError) as exc:
+                                item["state"] = "partial"
+                                item["artifact_packaging"] = {
+                                    "status": "blocked", "reason": str(exc)[:1000],
+                                }
+                                return outcomes
+                            continue
                         try:
                             mode = OperatingMode(os.environ.get(
                                 "BCS_QA_MODE", os.environ.get("BCS_WORKER_MODE", "autonomous")
