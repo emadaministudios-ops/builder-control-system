@@ -393,6 +393,39 @@ class SQLiteOrchestrationStoreTests(unittest.TestCase):
             self.assertEqual(job["metadata"]["objective"], "Create a downloadable PDF artifact.")
             store.close()
 
+    def test_execution_job_persists_planned_tasks_only_for_current_lease_owner(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "jobs.sqlite3")
+            now = datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc)
+            store.enqueue_execution_job(
+                job_id="job-plan-persist", task_ids=(), requested_by="owner",
+                now=now, job_type="build_request",
+                metadata={"objective": "Build a test project", "acceptance_criteria": []},
+            )
+            claimed = store.claim_next_execution_job(
+                worker_id="runner-a", now=now, lease_seconds=30,
+            )
+            self.assertFalse(store.persist_execution_job_tasks(
+                job_id="job-plan-persist", worker_id="runner-b", attempt=1,
+                task_ids=("task-a",), now=now,
+            ))
+            self.assertTrue(store.persist_execution_job_tasks(
+                job_id="job-plan-persist", worker_id="runner-a", attempt=claimed["attempt"],
+                task_ids=("task-a", "task-b"), now=now,
+            ))
+            self.assertEqual(store.get_execution_job("job-plan-persist")["task_ids"],
+                             ("task-a", "task-b"))
+            reclaimed = store.claim_next_execution_job(
+                worker_id="runner-b", now=now + timedelta(seconds=31), lease_seconds=30,
+            )
+            self.assertEqual(reclaimed["attempt"], 2)
+            self.assertEqual(reclaimed["task_ids"], ("task-a", "task-b"))
+            self.assertFalse(store.persist_execution_job_tasks(
+                job_id="job-plan-persist", worker_id="runner-a", attempt=claimed["attempt"],
+                task_ids=("different-task",), now=now + timedelta(seconds=32),
+            ))
+            store.close()
+
     def test_memory_database_supported(self):
         with SQLiteOrchestrationStore(":memory:") as store:
             store.save_task(self.record())
