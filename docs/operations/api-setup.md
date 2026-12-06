@@ -114,14 +114,24 @@ The development API uses a durable SQLite-backed queue and a process-local runne
 
 The operator may configure named, immutable test profiles through `BCS_QA_PROFILES_JSON`. Clients submit only a profile ID to `POST /v1/integrations/{integration_id}/qa`; they cannot supply command arguments, Docker images, repository paths or resource limits. Every profile command's executable must appear in the comma-separated `BCS_QA_ALLOWED_EXECUTABLES` allowlist. Configure `BCS_QA_DOCKER_IMAGE` and include that exact image in `BCS_QA_ALLOWED_IMAGES`. `BCS_DOCKER_EXECUTABLE` defaults to `docker`; `BCS_QA_MODE` defaults to `BCS_WORKER_MODE` (or `autonomous`) and accepts `supervised` or `autonomous`.
 
+Build the dedicated QA image on the machine that will execute the sandbox:
+
+```bash
+docker build -f Dockerfile.qa -t bcs-qa-python:3.14 .
+```
+
+The image installs the runtime dependencies plus the QA-only `pytest==9.0.2` dependency from `requirements-qa.txt`. The runtime image and `requirements.txt` do not include pytest.
+
 Example operator configuration:
 
 ```bash
-BCS_QA_PROFILES_JSON='{"python-unit":[{"check_id":"unit","name":"Python unit tests","argv":["python","-m","unittest","discover","-s","tests"]}]}'
-BCS_QA_ALLOWED_EXECUTABLES='python,pytest'
-BCS_QA_DOCKER_IMAGE='bcs-qa:stable'
-BCS_QA_ALLOWED_IMAGES='bcs-qa:stable'
+BCS_QA_PROFILES_JSON='{"python-unit-tests":[{"check_id":"python-unit-tests","name":"Python test suite","argv":["python","-B","-m","pytest","-p","no:cacheprovider","-q"]}]}'
+BCS_QA_ALLOWED_EXECUTABLES='python'
+BCS_QA_DOCKER_IMAGE='bcs-qa-python:3.14'
+BCS_QA_ALLOWED_IMAGES='bcs-qa-python:3.14'
 BCS_QA_MODE='autonomous'
 ```
+
+The host running the API must have a reachable Docker daemon and the configured image. A hosted control-plane container without a Docker daemon must leave executable QA unavailable; do not mark source review as executable test evidence. Use a dedicated isolated runner rather than executing untrusted project tests inside the API process.
 
 The route requires a human principal with `qa:execute` and returns HTTP 202 after placing an integration-QA job in the same durable, lease-based queue used for task execution. The job stores its integration ID, exact commit SHA and server-owned profile ID; clients can poll `/v1/execution-jobs/{job_id}` for queued/running/completed/partial/failed state and inspect `/v1/integrations/{integration_id}/qa` for the persisted assessment. The background worker revalidates the integration checkout against its recorded commit before invoking the existing network-disabled Docker sandbox. Jobs survive browser disconnects and can be reclaimed after an expired lease; execution remains at-least-once, not exactly-once. A successful job requires actual executed checks and retained evidence; static-only assessments remain `not_assessed` and do not count as completed. A successful result is recorded as `passed` only when at least one command actually executed and every check passed; static-only assessments remain `not_assessed`. No profile is enabled by default, and no test command is inferred from untrusted project files.
