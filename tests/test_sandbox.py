@@ -44,7 +44,17 @@ class SandboxCommandTests(unittest.TestCase):
         command = self.build()
         mount = command[command.index("--mount") + 1]
         self.assertTrue(mount.startswith(f"type=bind,src={self.root},dst=/workspace"))
+        self.assertTrue(mount.endswith(",readonly"))
         self.assertEqual(command[command.index("--workdir") + 1], "/workspace")
+
+    def test_controller_can_explicitly_allow_workspace_writes_for_packaging(self):
+        command = self.build(read_only_workspace=False)
+        mount = command[command.index("--mount") + 1]
+        self.assertEqual(mount, f"type=bind,src={self.root},dst=/workspace")
+
+    def test_rejects_invalid_workspace_mount_mode(self):
+        with self.assertRaises(SandboxConfigError):
+            self.build(read_only_workspace="yes")
 
     def test_worker_argv_is_preserved_without_shell_interpolation(self):
         argv = ("python", "-c", "print('hello; echo unsafe')")
