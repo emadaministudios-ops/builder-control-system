@@ -105,6 +105,21 @@ class PersistentOrchestratorTests(unittest.TestCase):
             self.assertIsNone(record.result)
             store.close()
 
+    def test_interrupted_task_with_missing_workspace_can_retry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "bcs.sqlite3")
+            now = datetime.now(timezone.utc)
+            task = WorkerTask("not-started", "parent", "builder", "Work", (), (),
+                              workspace_group_id="not-created-yet")
+            store.save_task(TaskRecord(task, TaskState.RUNNING, "worker-1", None, now, now))
+            recovered = Orchestrator(store=store, max_attempts=2)
+            result = recovered.recover_interrupted_tasks(lambda item: "missing")
+            record = recovered.get_task("not-started")
+            self.assertEqual(result["requeued"], ("not-started",))
+            self.assertEqual(record.state, TaskState.QUEUED)
+            self.assertEqual(record.task.attempt, 2)
+            store.close()
+
     def test_interrupted_task_with_dirty_or_unknown_workspace_is_preserved(self):
         for workspace_state in ("modified", "committed", "unknown"):
             with self.subTest(workspace_state=workspace_state), tempfile.TemporaryDirectory() as folder:
