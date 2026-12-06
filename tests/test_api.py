@@ -572,6 +572,13 @@ class BCSAPITests(unittest.TestCase):
                 headers={"Authorization": f"Bearer {self.human_token}"},
             )
         self.assertEqual(status_response.json()["job"]["state"], "completed")
+        persisted_job = self.runtime.store.get_execution_job(job_id)
+        self.assertGreaterEqual(len(persisted_job["task_ids"]), 1)
+        self.assertTrue(any(
+            self.runtime.orchestrator.get_task(task_id).task.objective
+            == "Build the requested module."
+            for task_id in persisted_job["task_ids"]
+        ))
 
 
     def test_human_can_enqueue_server_profiled_integration_qa(self):
