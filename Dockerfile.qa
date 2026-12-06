@@ -9,12 +9,13 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 
 WORKDIR /opt/bcs
 COPY requirements.txt ./requirements.txt
+COPY requirements-qa.txt ./requirements-qa.txt
 COPY qa_scripts/docx_integrity.py ./qa_scripts/docx_integrity.py
 COPY qa_scripts/docx_packager.py ./qa_scripts/docx_packager.py
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/* \
-    && python -m pip install --no-cache-dir -r requirements.txt \
+    && python -m pip install --no-cache-dir -r requirements-qa.txt \
     && groupadd --system --gid 10001 bcsqa \
     && useradd --system --uid 10001 --gid bcsqa --home-dir /tmp --no-create-home bcsqa
 
