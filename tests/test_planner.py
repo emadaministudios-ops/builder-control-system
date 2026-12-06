@@ -133,6 +133,38 @@ class TaskPlannerTests(unittest.TestCase):
         self.assertIn("previous_response", providers.calls[1][0][1]["content"])
         self.assertTrue(providers.calls[1][1]["json_mode"])
 
+    def test_uses_bounded_builder_and_qa_fallback_after_two_invalid_plans(self):
+        providers = FakeProviders(['{"tasks": []}', '{"tasks": []}'])
+        planner = TaskPlanner(providers=providers)
+        plan = planner.plan(
+            "Build a small calculator with add and subtract functions.",
+            ["Addition returns the correct sum.", "Subtraction returns the correct difference."],
+        )
+        self.assertEqual(len(providers.calls), 2)
+        self.assertEqual(plan.steps[0].role, "builder")
+        self.assertIn("Build a small calculator", plan.steps[0].objective)
+        qa = next(item for item in plan.steps if item.role == "qa-engineer")
+        self.assertIn("Addition returns the correct sum.", qa.acceptance_criteria)
+        self.assertIn("Subtraction returns the correct difference.", qa.acceptance_criteria)
+        self.assertEqual(qa.depends_on, ("implement-request",))
+        self.assertEqual(plan.execution_order[-1], qa.step_id)
+
+    def test_does_not_fallback_when_acceptance_criteria_exceed_safe_limit(self):
+        providers = FakeProviders(['{"tasks": []}', '{"tasks": []}'])
+        planner = TaskPlanner(providers=providers)
+        criteria = [f"Criterion {index} is satisfied." for index in range(21)]
+        with self.assertRaisesRegex(PlanningError, "too many acceptance criteria"):
+            planner.plan("Build a feature.", criteria)
+        self.assertEqual(len(providers.calls), 2)
+
+    def test_does_not_fallback_when_plan_has_unsupported_top_level_fields(self):
+        invalid = '{"steps": [], "extra": "not allowed"}'
+        providers = FakeProviders([invalid, invalid])
+        planner = TaskPlanner(providers=providers)
+        with self.assertRaisesRegex(PlanningError, "unsupported top-level fields"):
+            planner.plan("Build a feature.")
+        self.assertEqual(len(providers.calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
