@@ -84,6 +84,58 @@ class PersistentOrchestratorTests(unittest.TestCase):
             self.assertIn("outcome is unknown", recovered.result.summary)
             store.close()
 
+    def test_interrupted_task_retries_only_after_pristine_workspace_inspection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bcs.sqlite3"
+            store = SQLiteOrchestrationStore(path)
+            now = datetime.now(timezone.utc)
+            task = WorkerTask("safe-retry", "parent", "builder", "Work", (), (),
+                              workspace_group_id="project-safe")
+            store.save_task(TaskRecord(task, TaskState.RUNNING, "worker-1", None, now, now))
+            recovered = Orchestrator(store=store, max_attempts=2)
+            calls = []
+            result = recovered.recover_interrupted_tasks(
+                lambda item: (calls.append(item.workspace_group_id) or "pristine")
+            )
+            record = recovered.get_task("safe-retry")
+            self.assertEqual(result["requeued"], ("safe-retry",))
+            self.assertEqual(calls, ["project-safe"])
+            self.assertEqual(record.state, TaskState.QUEUED)
+            self.assertEqual(record.task.attempt, 2)
+            self.assertIsNone(record.result)
+            store.close()
+
+    def test_interrupted_task_with_dirty_or_unknown_workspace_is_preserved(self):
+        for workspace_state in ("modified", "committed", "unknown"):
+            with self.subTest(workspace_state=workspace_state), tempfile.TemporaryDirectory() as folder:
+                store = SQLiteOrchestrationStore(Path(folder) / "bcs.sqlite3")
+                now = datetime.now(timezone.utc)
+                task = WorkerTask("unsafe-retry", "parent", "builder", "Work", (), (),
+                                  workspace_group_id="project-unsafe")
+                store.save_task(TaskRecord(task, TaskState.RUNNING, "worker-1", None, now, now))
+                recovered = Orchestrator(store=store, max_attempts=2)
+                result = recovered.recover_interrupted_tasks(lambda _: workspace_state)
+                record = recovered.get_task("unsafe-retry")
+                self.assertEqual(result["requeued"], ())
+                self.assertEqual(result["preserved_for_inspection"], ("unsafe-retry",))
+                self.assertEqual(record.state, TaskState.FAILED)
+                self.assertEqual(record.task.attempt, 1)
+                store.close()
+
+    def test_interrupted_task_without_retry_budget_is_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "bcs.sqlite3")
+            now = datetime.now(timezone.utc)
+            task = WorkerTask("exhausted", "parent", "builder", "Work", (), (), attempt=2)
+            store.save_task(TaskRecord(task, TaskState.RUNNING, "worker-1", None, now, now))
+            recovered = Orchestrator(store=store, max_attempts=2)
+            called = []
+            result = recovered.recover_interrupted_tasks(lambda _: called.append(True) or "missing")
+            self.assertEqual(result["requeued"], ())
+            self.assertEqual(called, [])
+            self.assertEqual(recovered.get_task("exhausted").state, TaskState.FAILED)
+            store.close()
+
     def test_worker_handlers_are_not_restored_from_database(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "bcs.sqlite3"
