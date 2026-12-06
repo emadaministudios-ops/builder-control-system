@@ -191,6 +191,34 @@ class GitWorktreeManager:
         result = self._run(["status", "--porcelain", "--untracked-files=all"], cwd=record.path)
         return tuple(line for line in result.stdout.splitlines() if line.strip())
 
+    def inspect_recovery_state(self, workspace_group_id: str) -> str:
+        """Classify an interrupted task workspace without creating or modifying it.
+
+        Only a missing workspace or a clean checkout still at its base commit is
+        safe for automatic retry. Dirty or advanced branches are preserved.
+        """
+        group_id = self._identity(workspace_group_id)
+        with self._lock:
+            record = self._records.get(group_id)
+            if record is None:
+                branch, dirname = self._names(group_id)
+                orphan_path = self.worktree_root / dirname
+                branch_ref = self._run(["branch", "--list", branch]).stdout.strip()
+                # A partially-created or unregistered workspace must never be
+                # mistaken for an untouched task: preserve it for manual review.
+                return "unknown" if orphan_path.exists() or branch_ref else "missing"
+            if not record.path.is_dir():
+                return "unknown"
+            changes = self._run(
+                ["status", "--porcelain", "--untracked-files=all"], cwd=record.path
+            ).stdout.strip()
+            if changes:
+                return "modified"
+            ahead = self._run(
+                ["rev-list", "--count", f"{record.base_ref}..HEAD"], cwd=record.path
+            ).stdout.strip()
+            return "pristine" if ahead == "0" else "committed"
+
     def changed_files(self, workspace_group_id: str) -> tuple[str, ...]:
         record = self.record_for_group(workspace_group_id)
         result = self._run(["status", "--porcelain", "--untracked-files=all"], cwd=record.path)
