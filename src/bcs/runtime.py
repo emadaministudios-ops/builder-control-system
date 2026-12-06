@@ -1,3 +1,4 @@
+"""Application composition root for the BCS core services.
 
 This module wires durable storage, orchestration, and human approvals into one
 lifecycle. It does not start an HTTP server or connect model providers yet.
