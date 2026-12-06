@@ -1037,6 +1037,44 @@ class SQLiteOrchestrationStore:
                 self._connection.rollback()
                 raise StorageError("Could not claim execution job.") from exc
 
+    def persist_execution_job_tasks(self, *, job_id: str, worker_id: str, attempt: int,
+                                    task_ids, now: datetime) -> bool:
+        """Persist a planned build's task IDs while its worker still owns the lease."""
+        ids = tuple(task_ids)
+        if not 1 <= len(ids) <= 100 or len(set(ids)) != len(ids) or any(
+            not isinstance(item, str) or not item or len(item) > 256 for item in ids
+        ):
+            raise StorageError("Execution job task IDs are invalid.")
+        timestamp = self._timestamp(now)
+        with self._lock:
+            try:
+                self._connection.execute("BEGIN IMMEDIATE")
+                row = self._connection.execute(
+                    "SELECT payload FROM execution_jobs WHERE job_id=? AND state='running' AND lease_owner=? AND attempt=?",
+                    (job_id, worker_id, attempt),
+                ).fetchone()
+                if row is None:
+                    self._connection.commit()
+                    return False
+                data = json.loads(row["payload"])
+                existing = tuple(data.get("task_ids", []))
+                if existing and existing != ids:
+                    raise StorageError("Execution job already has a different persisted task plan.")
+                data.update({"task_ids": list(ids), "updated_at": timestamp})
+                encoded = self._json(data)
+                self._connection.execute(
+                    "UPDATE execution_jobs SET updated_at=?, payload=? WHERE job_id=? AND state='running' AND lease_owner=? AND attempt=?",
+                    (timestamp, encoded, job_id, worker_id, attempt),
+                )
+                self._connection.commit()
+                return True
+            except StorageError:
+                self._connection.rollback()
+                raise
+            except (sqlite3.Error, ValueError, TypeError) as exc:
+                self._connection.rollback()
+                raise StorageError("Could not persist execution job task plan.") from exc
+
     def heartbeat_execution_job(self, *, job_id: str, worker_id: str, attempt: int,
                                 now: datetime, lease_seconds: int) -> bool:
         from datetime import timedelta
