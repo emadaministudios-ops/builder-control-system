@@ -79,6 +79,37 @@ class GitWorktreeManagerTests(unittest.TestCase):
             self.manager.workspace_for_group("original-project").root,
         )
 
+    def test_recovery_inspection_distinguishes_missing_pristine_and_modified(self):
+        self.assertEqual(self.manager.inspect_recovery_state("not-created"), "missing")
+        workspace = self.manager.workspace_for_group("recoverable")
+        self.assertEqual(self.manager.inspect_recovery_state("recoverable"), "pristine")
+        (workspace.root / "partial.py").write_text("unfinished = True\n", encoding="utf-8")
+        self.assertEqual(self.manager.inspect_recovery_state("recoverable"), "modified")
+
+    def test_recovery_inspection_does_not_retry_orphan_workspace_or_branch(self):
+        group = "orphaned-workspace"
+        branch, dirname = self.manager._names(group)
+        orphan = self.manager.worktree_root / dirname
+        orphan.mkdir(parents=True)
+        self.assertEqual(self.manager.inspect_recovery_state(group), "unknown")
+        orphan.rmdir()
+        git(self.repo, "branch", branch)
+        self.assertEqual(self.manager.inspect_recovery_state(group), "unknown")
+
+    def test_pristine_workspace_remains_retryable_when_base_branch_advances(self):
+        self.manager.workspace_for_group("base-advanced")
+        (self.repo / "new-base-file.txt").write_text("advance\n", encoding="utf-8")
+        git(self.repo, "add", "new-base-file.txt")
+        git(self.repo, "commit", "-m", "advance development")
+        self.assertEqual(self.manager.inspect_recovery_state("base-advanced"), "pristine")
+
+    def test_recovery_inspection_preserves_clean_but_advanced_branch(self):
+        workspace = self.manager.workspace_for_group("committed-work")
+        (workspace.root / "completed.py").write_text("DONE = True\n", encoding="utf-8")
+        git(workspace.root, "add", "completed.py")
+        git(workspace.root, "commit", "-m", "completed specialist output")
+        self.assertEqual(self.manager.inspect_recovery_state("committed-work"), "committed")
+
     def test_dirty_worktree_cannot_be_removed(self):
         workspace = self.manager.workspace_for_group("keep-me")
         (workspace.root / "unfinished.txt").write_text("keep", encoding="utf-8")
