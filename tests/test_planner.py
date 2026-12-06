@@ -126,13 +126,16 @@ class TaskPlannerTests(unittest.TestCase):
         self.assertEqual([item.step_id for item in plan.steps[:2]], ["build-module", "build-module-2"])
         self.assertEqual(len(set(plan.execution_order)), len(plan.execution_order))
 
-    def test_rejects_duplicate_step_ids(self):
-        planner, _ = self.planner([
+    def test_uses_bounded_fallback_after_duplicate_model_step_ids(self):
+        planner, providers = self.planner([
             step("first", "builder", "Build A.", "A works."),
             step("first", "builder", "Build B.", "B works."),
         ])
-        with self.assertRaises(PlanningError):
-            planner.plan("Build feature.")
+        plan = planner.plan("Build feature.")
+        self.assertEqual(len(providers.calls), 2)
+        self.assertEqual(plan.steps[0].step_id, "implement-request")
+        self.assertEqual(plan.steps[0].role, "builder")
+        self.assertTrue(any(item.role == "qa-engineer" for item in plan.steps))
 
     def test_requires_a_valid_json_object(self):
         providers = FakeProviders("not json")
