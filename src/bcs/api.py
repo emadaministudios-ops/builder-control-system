@@ -997,7 +997,8 @@ def create_app(
         }
 
     @app.post("/v1/tasks/dispatch", status_code=status.HTTP_202_ACCEPTED)
-    def dispatch_tasks(        payload: TaskDispatchInput,
+    def dispatch_tasks(
+        payload: TaskDispatchInput,
         principal: Principal = Depends(require_principal),
     ):
         require_scope(principal, "tasks:execute")
