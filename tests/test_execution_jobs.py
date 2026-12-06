@@ -135,6 +135,31 @@ class ExecutionJobWorkflowTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_build_job_with_remote_qa_queued_is_partial_not_verified(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "remote-qa-build.sqlite3")
+            store.enqueue_execution_job(
+                job_id="build-awaiting-remote-qa", task_ids=("task-one",),
+                requested_by="owner", now=datetime.now(timezone.utc),
+                job_type="build_request",
+            )
+            service = ExecutionJobService(
+                store,
+                scheduler=type("Scheduler", (), {"dispatch_plan": lambda self, ids: None})(),
+                execution_handler=lambda job: [{
+                    "task_id": "integration-one", "state": "completed",
+                    "qa": {"status": "queued_remote", "qa_job_id": "remote-qa-one"},
+                }],
+                worker_id="build-runner",
+            )
+            try:
+                service.run_once()
+                record = store.get_execution_job("build-awaiting-remote-qa")
+                self.assertEqual(record["state"], "partial")
+                self.assertEqual(record["outcomes"][0]["qa"]["status"], "queued_remote")
+            finally:
+                store.close()
+
     def test_job_runner_marks_qa_blocked_work_as_partial(self):
         with tempfile.TemporaryDirectory() as folder:
             store = SQLiteOrchestrationStore(Path(folder) / "jobs.sqlite3")

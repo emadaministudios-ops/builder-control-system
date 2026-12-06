@@ -561,6 +561,30 @@ def create_app(
                     elif not image or image not in allowed_images:
                         qa_status = "blocked"
                         qa_reason = "The configured Docker QA image is missing or not allowlisted."
+                    elif remote_qa_enabled:
+                        try:
+                            remote_job = active_job_service.enqueue_workflow(
+                                "integration_qa",
+                                (integration.integration_id,),
+                                job["requested_by"],
+                                metadata={
+                                    "integration_id": integration.integration_id,
+                                    "profile_ids": profile_ids,
+                                    "commit_sha": integration.commit_sha,
+                                },
+                            )
+                            qa_status = "queued_remote"
+                            qa_reason = (
+                                "Integration completed. Executable QA was queued for the "
+                                "authenticated remote Docker agent; the artifact is not verified yet."
+                            )
+                            qa_details = {
+                                "qa_job_id": remote_job["job_id"],
+                                "qa_status_url": f"/v1/execution-jobs/{remote_job['job_id']}",
+                            }
+                        except (KeyError, ValueError, RuntimeError) as exc:
+                            qa_status = "blocked"
+                            qa_reason = f"Remote executable QA could not be queued: {str(exc)[:800]}"
                     else:
                         from .qa_runner import QACheckSpec
                         checks = tuple(
@@ -1299,10 +1323,20 @@ def create_app(
         if job is None:
             return {"job": None}
         metadata = job.get("metadata", {})
-        profile = app.state.bcs_qa_profiles.get(metadata.get("profile_id"))
-        if (not profile or metadata.get("integration_id") not in {
-            item["integration_id"] for item in active_runtime.integration_history()
-        }):
+        profile_ids = metadata.get("profile_ids")
+        if profile_ids is None:
+            profile_ids = [metadata.get("profile_id")]
+        profiles = (
+            [app.state.bcs_qa_profiles.get(item) for item in profile_ids]
+            if isinstance(profile_ids, list) and profile_ids
+            and all(isinstance(item, str) for item in profile_ids)
+            else []
+        )
+        profile = tuple(check for selected in profiles if selected for check in selected)
+        if (not profiles or any(selected is None for selected in profiles) or not profile
+            or metadata.get("integration_id") not in {
+                item["integration_id"] for item in active_runtime.integration_history()
+            }):
             active_runtime.store.fail_execution_job(
                 job_id=job["job_id"], worker_id=principal.actor_id,
                 attempt=job["attempt"], error="Remote QA job metadata is no longer valid.",
@@ -1312,7 +1346,7 @@ def create_app(
         return {"job": {
             "job_id": job["job_id"], "attempt": job["attempt"],
             "integration_id": metadata["integration_id"],
-            "commit_sha": metadata["commit_sha"], "profile_id": metadata["profile_id"],
+            "commit_sha": metadata["commit_sha"], "profile_ids": profile_ids,
             "checks": [{"check_id": item["check_id"], "name": item["name"], "argv": list(item["argv"])} for item in profile],
             "download_url": f"/v1/integrations/{metadata['integration_id']}/download",
         }}
@@ -1348,8 +1382,18 @@ def create_app(
         metadata = job.get("metadata", {})
         if metadata.get("commit_sha") != payload.commit_sha:
             raise HTTPException(status_code=409, detail="Remote QA result commit does not match the queued integration.")
-        profile = app.state.bcs_qa_profiles.get(metadata.get("profile_id"))
-        if profile is None or len(payload.checks) != len(profile):
+        profile_ids = metadata.get("profile_ids")
+        if profile_ids is None:
+            profile_ids = [metadata.get("profile_id")]
+        profiles = (
+            [app.state.bcs_qa_profiles.get(item) for item in profile_ids]
+            if isinstance(profile_ids, list) and profile_ids
+            and all(isinstance(item, str) for item in profile_ids)
+            else []
+        )
+        profile = tuple(check for selected in profiles if selected for check in selected)
+        if (not profiles or any(selected is None for selected in profiles)
+            or not profile or len(payload.checks) != len(profile)):
             raise HTTPException(status_code=422, detail="Remote QA result does not match the trusted profile.")
         submitted_ids = [item.check_id for item in payload.checks]
         expected_ids = [item["check_id"] for item in profile]

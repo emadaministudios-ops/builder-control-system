@@ -5,9 +5,10 @@ BCS can keep its API/control plane on Railway while executing integration QA on 
 ## Security model
 
 - Railway queues `integration_qa` execution jobs and excludes them from its ordinary background worker when `BCS_QA_REMOTE_AGENT_ENABLED=true`.
-- A dedicated worker principal needs only `qa:agent` and `integrations:read`. Keep the human token set intact; add the worker digest through `BCS_API_TOKEN_HASHES_EXTRA`.
+- A dedicated worker principal needs only `qa:agent` and `tasks:read`. Keep the human token set intact; add the worker digest through `BCS_API_TOKEN_HASHES_EXTRA`.
 - The agent downloads the exact integrated commit archive over authenticated HTTPS, rejects path traversal and symlinks, and extracts it into a temporary directory.
 - Each check runs in the operator-selected, locally allowlisted image with network disabled, a read-only root filesystem, read-only workspace mount, dropped Linux capabilities, no-new-privileges, PID/memory/CPU limits, and a bounded timeout/output size.
+- Build execution automatically enqueues the exact integrated commit and all matching trusted QA profiles for remote execution; the ordinary Railway worker deliberately leaves integration_qa jobs queued.
 - The API rebuilds the QA report from the trusted server-side profile and observed process results. It does not accept a worker-supplied command or QA status.
 - Do not expose the Docker socket or enable a public TCP Docker endpoint.
 

@@ -139,11 +139,11 @@ class ExecutionJobService:
             fully_completed = sum(
                 item.get("state") == "completed"
                 and item.get("qa", {}).get("status", "not_configured")
-                not in {"blocked", "repair_required", "failed", "error", "not_assessed"}
+                not in {"blocked", "repair_required", "failed", "error", "not_assessed", "queued_remote"}
                 for item in outcomes
             )
             state = "completed" if fully_completed == len(outcomes) else (
-                "partial" if worker_completed and job.get("job_type", "tasks") == "tasks"
+                "partial" if worker_completed and job.get("job_type", "tasks") in {"tasks", "build_request"}
                 else "failed"
             )
             self.store.complete_execution_job(
