@@ -104,5 +104,3 @@ Do not report a build or test as successful unless it was executed and its resul
 - [Worker execution](docs/architecture/worker-execution.md)
 - [Component assessment](docs/architecture/component-assessment.md)
 - [Worker contracts](docs/contracts/worker-contracts.md)
-
-[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]
