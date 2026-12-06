@@ -107,6 +107,25 @@ class TaskPlannerTests(unittest.TestCase):
         with self.assertRaises(PlanningError):
             planner.plan("Build a calculator with four arithmetic functions.")
 
+    def test_canonicalizes_model_step_ids_and_dependency_references(self):
+        planner, _ = self.planner([
+            step("Build_Module", "builder", "Build the requested module.", "The module exists."),
+            step("QA Review", "qa-engineer", "Review the requested module.", "The module passes QA.", ("Build_Module",)),
+        ])
+        plan = planner.plan("Build a module.")
+        self.assertEqual([item.step_id for item in plan.steps], ["build-module", "qa-review"])
+        self.assertEqual(plan.steps[1].depends_on, ("build-module",))
+        self.assertEqual(plan.execution_order, ("build-module", "qa-review"))
+
+    def test_canonical_step_id_collisions_receive_deterministic_suffixes(self):
+        planner, _ = self.planner([
+            step("Build Module", "builder", "Build the first module.", "The first module exists."),
+            step("build_module", "builder", "Build the second module.", "The second module exists."),
+        ])
+        plan = planner.plan("Build two modules.")
+        self.assertEqual([item.step_id for item in plan.steps[:2]], ["build-module", "build-module-2"])
+        self.assertEqual(len(set(plan.execution_order)), len(plan.execution_order))
+
     def test_rejects_duplicate_step_ids(self):
         planner, _ = self.planner([
             step("first", "builder", "Build A.", "A works."),

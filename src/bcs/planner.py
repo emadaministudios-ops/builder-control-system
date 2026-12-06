@@ -98,19 +98,47 @@ class TaskPlanner:
         items = data["steps"]
         if not isinstance(items, list) or not 1 <= len(items) <= self.max_steps:
             raise PlanningError("Plan must contain between 1 and the configured maximum number of steps.")
+        # Models often return otherwise-valid IDs containing spaces, underscores,
+        # uppercase letters, or punctuation. Canonicalize identifiers deterministically
+        # and remap dependency references; keep duplicate source IDs a hard error.
+        source_ids = []
+        for item in items:
+            if not isinstance(item, dict) or "step_id" not in item:
+                raise PlanningError("A plan step does not match the required schema.")
+            source_id = item["step_id"]
+            if not isinstance(source_id, str) or not source_id.strip() or len(source_id) > 120:
+                raise PlanningError("Plan step IDs must be non-empty bounded strings.")
+            source_ids.append(source_id.strip())
+        if len(set(source_ids)) != len(source_ids):
+            raise PlanningError("Plan step IDs must be unique.")
+        id_map = {}
+        used_ids = set()
+        for source_id in source_ids:
+            canonical = re.sub(r"[^a-z0-9-]+", "-", source_id.casefold()).strip("-")
+            canonical = re.sub(r"-{2,}", "-", canonical) or "step"
+            if not canonical[0].isalpha():
+                canonical = "step-" + canonical
+            base = canonical[:40].rstrip("-") or "step"
+            canonical = base
+            suffix = 2
+            while canonical in used_ids:
+                ending = f"-{suffix}"
+                canonical = base[:40 - len(ending)].rstrip("-") + ending
+                suffix += 1
+            used_ids.add(canonical)
+            id_map[source_id] = canonical
+
         steps = []
         seen = set()
         for item in items:
-            if not isinstance(item, dict) or set(item) != {
+            if set(item) != {
                 "step_id", "role", "objective", "acceptance_criteria", "depends_on"
             }:
                 raise PlanningError("A plan step does not match the required schema.")
-            step_id, role, sub_objective = item["step_id"], item["role"], item["objective"]
-            if (
-                not isinstance(step_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", step_id)
-                or step_id in seen
-            ):
-                raise PlanningError("Plan step IDs must be unique, lowercase identifiers.")
+            step_id = id_map[item["step_id"].strip()]
+            role, sub_objective = item["role"], item["objective"]
+            if step_id in seen:
+                raise PlanningError("Plan step IDs must be unique after normalization.")
             if not isinstance(role, str) or role not in _ALLOWED_ROLES:
                 raise PlanningError("Plan contains an unsupported specialist role.")
             if not isinstance(sub_objective, str) or not sub_objective.strip() or len(sub_objective) > 4000:
@@ -129,11 +157,13 @@ class TaskPlanner:
             dependencies = item["depends_on"]
             if (
                 not isinstance(dependencies, list)
-                or any(not isinstance(value, str) or not value for value in dependencies)
-                or any(not isinstance(value, str) for value in dependencies)
-                or len(set(dependencies)) != len(dependencies)
-                or step_id in dependencies
+                or any(not isinstance(value, str) or not value.strip() for value in dependencies)
             ):
+                raise PlanningError("Plan dependencies must be unique, valid, and non-self-referential.")
+            dependencies = [
+                id_map.get(value.strip(), value.strip()) for value in dependencies
+            ]
+            if len(set(dependencies)) != len(dependencies) or step_id in dependencies:
                 raise PlanningError("Plan dependencies must be unique, valid, and non-self-referential.")
             seen.add(step_id)
             steps.append(PlanStep(
@@ -232,6 +262,8 @@ class TaskPlanner:
                             "{\"steps\":[{\"step_id\":\"requirements\",\"role\":\"requirements-analyst\","
                             "\"objective\":\"specific work\",\"acceptance_criteria\":[\"observable result\"],"
                             "\"depends_on\":[]}]}. Each step must have 1-20 acceptance criteria. "
+                            "Use unique step_id strings; the system canonicalizes spaces, underscores, and "
+                            "uppercase characters into lowercase hyphenated IDs and remaps dependencies. "
                             "Use only allowed_roles supplied by the user message. Include QA as a distinct "
                             "step after implementation, and documentation only when relevant. The JSON schema "
                             "example values are placeholders, NOT valid output: never copy phrases such as "
