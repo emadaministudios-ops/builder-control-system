@@ -61,5 +61,3 @@ This replaces the original design-only assessment. The source modules and tests 
 5. Resolve the Groq 403 through a valid provider credential or provider-side account access; keep Ollama as the fallback.
 6. Decide whether the Railway development service should become a full remote runner. That requires persistent Git/worktree storage and an approved executable QA runner, followed by an explicitly authorized deployment.
 7. Only after the above checks pass, prepare a release commit and verify the target branch; do not deploy without explicit release authorization.
-
-[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]
