@@ -319,7 +319,11 @@ class TaskPlanner:
                 # Only recover from a missing top-level plan envelope. Semantic
                 # validation failures (unsafe roles, bad dependencies, cycles,
                 # placeholder work, etc.) must remain hard failures.
-                if str(second_error) != "Planner response is missing the required steps array.":
+                recoverable_errors = {
+                    "Planner response is missing the required steps array.",
+                    "Plan step IDs must be unique.",
+                }
+                if str(second_error) not in recoverable_errors:
                     raise
                 # A bounded deterministic fallback keeps the build queue usable
                 # when both model attempts omit the required plan envelope. It does
