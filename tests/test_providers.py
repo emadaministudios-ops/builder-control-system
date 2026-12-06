@@ -166,6 +166,24 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         self.assertNotIn("temperature", payload)
         self.assertNotIn("max_tokens", payload)
 
+    def test_groq_gpt_oss_uses_low_hidden_reasoning(self):
+        config = ProviderConfig(
+            "groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b",
+            api_key_env="BCS_TEST_GROQ_KEY",
+        )
+        fake = FakeResponse(response_body())
+        with patch.dict(os.environ, {"BCS_TEST_GROQ_KEY": "test-secret"}):
+            with patch("urllib.request.urlopen", return_value=fake) as open_url:
+                OpenAICompatibleProvider(config).complete(
+                    [{"role": "user", "content": "Reply with a short answer."}],
+                    temperature=0, max_tokens=32,
+                )
+        request = open_url.call_args.args[0]
+        payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(payload["reasoning_effort"], "low")
+        self.assertEqual(payload["reasoning_format"], "hidden")
+        self.assertEqual(payload["max_tokens"], 32)
+
     def test_cloud_provider_uses_environment_credential(self):
         config = ProviderConfig(
             "cloud", "https://api.example.com/v1", "cloud-model",
@@ -179,6 +197,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
                 )
         request = open_url.call_args.args[0]
         self.assertEqual(request.get_header("Authorization"), "Bearer test-secret")
+        self.assertEqual(request.get_header("User-agent"), "OpenAI/Python BCS/1.0")
 
     def test_openai_compatible_json_mode_requests_json_object(self):
         config = ProviderConfig(

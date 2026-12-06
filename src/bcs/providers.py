@@ -200,13 +200,28 @@ class OpenAICompatibleProvider:
         else:
             payload_data["temperature"] = temperature
             payload_data["max_tokens"] = max_tokens
+        if (
+            self.config.base_url.lower().rstrip("/") == "https://api.groq.com/openai/v1"
+            and self.config.model.startswith("openai/gpt-oss")
+        ):
+            # Groq's GPT-OSS models may spend the entire small completion budget
+            # on reasoning and return empty message.content unless reasoning is
+            # explicitly kept low and hidden.
+            payload_data["reasoning_effort"] = "low"
+            payload_data["reasoning_format"] = "hidden"
         if json_mode:
             payload_data["response_format"] = {"type": "json_object"}
         payload = json.dumps(
             payload_data, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
         url = self.config.base_url.rstrip("/") + "/chat/completions"
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            # A standards-based client identifier avoids Cloudflare bot filtering
+            # on some OpenAI-compatible provider gateways (including Groq).
+            "User-Agent": "OpenAI/Python BCS/1.0",
+        }
         if self.config.api_key_env:
             api_key = os.environ.get(self.config.api_key_env)
             if not api_key:
@@ -287,22 +302,18 @@ class ProviderRegistry:
         if selected not in self._providers:
             raise ProviderError("Requested model provider is not registered.")
 
-        selected_config = getattr(self._providers[selected], "config", None)
-        order = [selected]
-        for candidate, provider in self._providers.items():
-            if candidate == selected:
-                continue
-            candidate_config = getattr(provider, "config", None)
-            if selected_config is not None and candidate_config is not None:
-                same_endpoint = (
-                    selected_config.base_url.rstrip("/")
-                    == candidate_config.base_url.rstrip("/")
-                )
-                if same_endpoint and selected_config.model == candidate_config.model:
-                    # Different IDs pointing at the same model endpoint are not
-                    # independent backups. Retrying the same local model after a
-                    # timeout can waste another full provider timeout window.
+        order = []
+        seen_targets = set()
+        for candidate in [selected, *(item for item in self._providers if item != selected)]:
+            config = getattr(self._providers[candidate], "config", None)
+            if config is not None:
+                target = (config.base_url.lower().rstrip("/"), config.model)
+                if target in seen_targets:
+                    # Different IDs pointing at the same endpoint and model are
+                    # not independent backups. Retrying the same local model can
+                    # waste another full provider timeout window.
                     continue
+                seen_targets.add(target)
             order.append(candidate)
         failures = []
         for candidate in order:
