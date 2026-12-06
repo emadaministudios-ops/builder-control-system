@@ -53,6 +53,46 @@ class TokenAuthenticatorTests(unittest.TestCase):
         self.assertEqual(principal.actor_id, "configured-owner")
         self.assertEqual(principal.actor_type, ActorType.HUMAN)
 
+    def test_environment_merges_additive_token_hashes(self):
+        primary_token = "primary-token-for-test"
+        extra_token = "dedicated-qa-agent-token"
+        primary = [{
+            "token_sha256": hashlib.sha256(primary_token.encode()).hexdigest(),
+            "actor_id": "configured-owner",
+            "actor_type": "human",
+            "scopes": ["tasks:read"],
+        }]
+        extra = [{
+            "token_sha256": hashlib.sha256(extra_token.encode()).hexdigest(),
+            "actor_id": "qa-agent-1",
+            "actor_type": "worker",
+            "scopes": ["qa:agent", "tasks:read"],
+        }]
+        with patch.dict(os.environ, {
+            "BCS_API_TOKEN_HASHES": json.dumps(primary),
+            "BCS_API_TOKEN_HASHES_EXTRA": json.dumps(extra),
+        }, clear=False):
+            loaded = TokenAuthenticator.from_environment()
+        self.assertEqual(loaded.authenticate(f"Bearer {primary_token}").actor_id, "configured-owner")
+        agent = loaded.authenticate(f"Bearer {extra_token}")
+        self.assertEqual(agent.actor_id, "qa-agent-1")
+        self.assertEqual(agent.actor_type, ActorType.WORKER)
+
+    def test_duplicate_digest_across_primary_and_extra_is_rejected(self):
+        digest = hashlib.sha256(self.token.encode()).hexdigest()
+        entry = {
+            "token_sha256": digest,
+            "actor_id": "configured-owner",
+            "actor_type": "human",
+            "scopes": ["tasks:read"],
+        }
+        with patch.dict(os.environ, {
+            "BCS_API_TOKEN_HASHES": json.dumps([entry]),
+            "BCS_API_TOKEN_HASHES_EXTRA": json.dumps([entry]),
+        }, clear=False):
+            with self.assertRaises(ValueError):
+                TokenAuthenticator.from_environment()
+
     def test_invalid_environment_configuration_is_rejected(self):
         with patch.dict(os.environ, {"BCS_API_TOKEN_HASHES": "not-json"}):
             with self.assertRaises(ValueError):

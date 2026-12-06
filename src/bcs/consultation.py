@@ -90,6 +90,7 @@ class SpecialistConsultant:
                 [{"role": "system", "content": system},
                  {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                 provider_id=self.provider_id, temperature=0.2, max_tokens=self.max_tokens,
+                json_mode=True,
             )
             data = json.loads(response.content)
         except (ProviderError, TypeError, json.JSONDecodeError) as exc:
@@ -216,6 +217,7 @@ class ConsultationRouter:
                 [{"role": "system", "content": system},
                  {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
                 provider_id=self.provider_id, temperature=0.1, max_tokens=500,
+                json_mode=True,
             )
             data = json.loads(response.content)
         except (ProviderError, TypeError, json.JSONDecodeError) as exc:

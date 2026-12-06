@@ -67,7 +67,10 @@ class BCSRuntime:
     ):
         """Ask BRAIN for a dependency-aware plan and persist its specialist tasks."""
         planner = self.planner if provider_id is None else TaskPlanner(
-            providers=self.providers, provider_id=provider_id
+            providers=self.providers,
+            provider_id=provider_id,
+            max_steps=self.planner.max_steps,
+            max_tokens=self.planner.max_tokens,
         )
         plan = planner.plan(objective, acceptance_criteria)
         plan_id = "plan_" + uuid4().hex
@@ -82,6 +85,12 @@ class BCSRuntime:
                 acceptance_criteria=step.acceptance_criteria,
                 role=step.role,
                 dependency_ids=tuple(task_ids[item] for item in step.depends_on),
+                request_context=(
+                    "Original user request:\n" + objective.strip()
+                    + ("\nOriginal user acceptance criteria:\n- " + "\n- ".join(
+                        str(item) for item in acceptance_criteria
+                    ) if acceptance_criteria else "")
+                )[:30000],
             )
         return plan, tuple(records[item] for item in plan.execution_order)
 
@@ -132,6 +141,12 @@ class BCSRuntime:
         consultation_ids: dict[str, str] = {}
 
         def consultation_provider(task: WorkerTask) -> str:
+            # Requirements analysis is a routine, non-implementation stage. It
+            # already receives the complete request context and does not need an
+            # additional model-to-model routing call before it can proceed.
+            if task.role == "requirements-analyst":
+                consultation_cache[task.task_id] = ""
+                return ""
             if task.task_id not in consultation_cache:
                 context_parts = []
                 try:
@@ -200,6 +215,7 @@ class BCSRuntime:
             providers=self.providers,
             gateway_factory=gateway_factory,
             provider_id=provider_id,
+            max_tokens=int(os.environ.get("BCS_WORKER_MAX_TOKENS", "2048")),
             consultation_provider=consultation_provider,
         )
         self.orchestrator.register_worker(
@@ -463,10 +479,18 @@ class BCSRuntime:
         worker_id: str = "qa-supervisor",
         mode: OperatingMode = OperatingMode.AUTONOMOUS,
         provider_id: str | None = None,
+        max_tokens: int | None = None,
     ) -> QASupervisor:
         """Create an independent read-only QA reviewer for trusted task workspaces."""
         if not callable(workspace_factory):
             raise TypeError("A trusted QA workspace factory is required.")
+        if max_tokens is None:
+            try:
+                max_tokens = int(os.environ.get("BCS_QA_REVIEW_MAX_TOKENS", "768"))
+            except ValueError as exc:
+                raise RuntimeError("BCS_QA_REVIEW_MAX_TOKENS must be an integer.") from exc
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 256 <= max_tokens <= 4096:
+            raise ValueError("QA review token limit must be between 256 and 4096.")
 
         def gateway_factory(task: WorkerTask) -> WorkspaceToolGateway:
             workspace = workspace_factory(task)
@@ -490,6 +514,7 @@ class BCSRuntime:
             providers=self.providers,
             gateway_factory=gateway_factory,
             provider_id=provider_id,
+            max_tokens=max_tokens,
         )
 
     def create_qa_execution_runner(
@@ -503,6 +528,7 @@ class BCSRuntime:
         mode: OperatingMode = OperatingMode.AUTONOMOUS,
         worker_id: str = "qa-runner",
         limits: SandboxLimits = SandboxLimits(),
+        read_only_workspace: bool = True,
     ) -> QAExecutionRunner:
         """Create a sandboxed executable QA runner for a trusted task workspace."""
         if not isinstance(task, WorkerTask):
@@ -534,6 +560,7 @@ class BCSRuntime:
             image=image,
             allowed_images=allowed_images,
             limits=limits,
+            read_only_workspace=read_only_workspace,
         )
         return QAExecutionRunner(executor, self.evidence_store)
 
@@ -549,6 +576,7 @@ class BCSRuntime:
         mode: OperatingMode = OperatingMode.AUTONOMOUS,
         worker_id: str = "qa-runner",
         limits: SandboxLimits = SandboxLimits(),
+        read_only_workspace: bool = True,
     ) -> QAReport:
         """Execute controller-defined QA commands and retain their evidence."""
         runner = self.create_qa_execution_runner(
@@ -560,6 +588,7 @@ class BCSRuntime:
             mode=mode,
             worker_id=worker_id,
             limits=limits,
+            read_only_workspace=read_only_workspace,
         )
         report = runner.run(task_id=task.task_id, checks=checks)
         self._record_qa_consultation_assessments(report)
@@ -815,6 +844,29 @@ class BCSRuntime:
                 entry["qa"] = {
                     "status": "blocked", "reviews": 0, "repair_task_ids": [],
                     "reason": "Task record disappeared before QA review.",
+                }
+                outcomes.append(entry)
+                continue
+            artifact_extensions = {
+                ".docx", ".pdf", ".xlsx", ".pptx", ".zip",
+                ".png", ".jpg", ".jpeg", ".gif", ".webp",
+            }
+            changed_files = outcome.result.changed_files
+            artifact_only = bool(changed_files) and all(
+                Path(path).suffix.lower() in artifact_extensions
+                for path in changed_files
+            )
+            if (
+                (record.task.role in {"requirements-analyst", "qa-engineer"} and not changed_files)
+                or artifact_only
+            ):
+                entry["qa"] = {
+                    "status": "not_applicable", "reviews": 0, "repair_task_ids": [],
+                    "reason": (
+                        "No source-code review is applicable to this analysis-only or binary-artifact "
+                        "task. The controller-owned executable QA profile will verify generated artifacts "
+                        "after integration; no test pass is claimed here."
+                    ),
                 }
                 outcomes.append(entry)
                 continue
@@ -1270,7 +1322,7 @@ def create_runtime(
     *,
     approval_ttl_seconds: int = 900,
     max_attempts: int = 2,
-    max_concurrency: int = 2,
+    max_concurrency: int | None = None,
     provider_configs: tuple[ProviderConfig, ...] | None = None,
     default_provider_id: str | None = None,
 ) -> BCSRuntime:
@@ -1313,9 +1365,22 @@ def create_runtime(
             ttl=timedelta(seconds=approval_ttl_seconds), store=store
         )
         feedback = FeedbackController(store=store)
-        scheduler = TaskScheduler(orchestrator, max_concurrency=max_concurrency)
+        scheduler = TaskScheduler(
+            orchestrator,
+            max_concurrency=(
+                int(os.environ.get("BCS_MAX_CONCURRENCY", "2"))
+                if max_concurrency is None else max_concurrency
+            ),
+        )
         evidence_store = EvidenceStore(repository=store)
-        planner = TaskPlanner(providers=providers, provider_id=default_provider_id)
+        planner = TaskPlanner(
+            providers=providers,
+            provider_id=(
+                os.environ.get("BCS_PLANNER_PROVIDER_ID") or default_provider_id
+            ),
+            max_steps=int(os.environ.get("BCS_PLANNER_MAX_STEPS", "12")),
+            max_tokens=int(os.environ.get("BCS_PLANNER_MAX_TOKENS", "2048")),
+        )
         return BCSRuntime(
             store=store,
             orchestrator=orchestrator,

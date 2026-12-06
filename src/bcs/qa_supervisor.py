@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
+import ast
 import json
 import uuid
 
@@ -89,17 +90,48 @@ class QASupervisor:
             raise ValueError("QA model response must be a JSON object.")
         return value
 
-    def _call(self, system: str, user: str) -> dict:
-        response = self.providers.complete(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            provider_id=self.provider_id,
-            temperature=0.1,
-            max_tokens=self.max_tokens,
-        )
-        return self._json_response(response.content)
+    def _call(
+        self,
+        system: str,
+        user: str,
+        *,
+        validator: Callable[[dict], object] | None = None,
+    ) -> dict:
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+        for attempt in range(2):
+            response = self.providers.complete(
+                messages,
+                provider_id=self.provider_id,
+                temperature=0.1,
+                max_tokens=self.max_tokens,
+                json_mode=True,
+            )
+            try:
+                value = self._json_response(response.content)
+                if validator is not None:
+                    validator(value)
+                return value
+            except (ValueError, TypeError) as exc:
+                if attempt:
+                    raise
+                messages.extend([
+                    {"role": "assistant", "content": response.content[:12000]},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous QA response failed validation: "
+                            + str(exc)[:200]
+                            + ". Return a corrected JSON object only, matching "
+                            "the exact schema in the original request. Do not add "
+                            "Markdown fences, commentary, or extra keys. Keep the "
+                            "response concise and preserve the original requirements."
+                        ),
+                    },
+                ])
+        raise ValueError("QA model did not produce a valid response.")
 
     def _requirements(self, value: dict) -> tuple[tuple[str, str], ...]:
         if set(value) != {"requirements"} or not isinstance(value["requirements"], list):
@@ -123,22 +155,26 @@ class QASupervisor:
         return tuple(items)
 
     def _findings(self, value: dict, requirement_ids: set[str], changed_files: set[str]):
-        if set(value) != {"summary", "findings", "recommended_specialist"}:
-            raise ValueError("QA critique schema is invalid.")
+        required_fields = {"summary", "findings"}
+        if not required_fields.issubset(value):
+            missing = ", ".join(sorted(required_fields - set(value)))
+            raise ValueError(f"QA critique is missing required fields: {missing}.")
         if not isinstance(value["summary"], str) or not value["summary"].strip():
             raise ValueError("QA critique summary is required.")
         if not isinstance(value["findings"], list) or len(value["findings"]) > 100:
             raise ValueError("QA findings list is invalid.")
-        specialist = value["recommended_specialist"]
+        specialist = value.get("recommended_specialist")
+        if isinstance(specialist, str) and specialist.strip().casefold() in {"", "none", "null", "n/a"}:
+            specialist = None
         if specialist is not None and specialist not in self._SPECIALISTS:
             raise ValueError("QA recommended an unknown specialist role.")
         findings = []
         for item in value["findings"]:
             fields = {
                 "requirement_id", "severity", "issue", "expected",
-                "observed", "suggestion", "file_path",
+                "observed", "suggestion",
             }
-            if not isinstance(item, dict) or set(item) != fields:
+            if not isinstance(item, dict) or not fields.issubset(item):
                 raise ValueError("QA finding schema is invalid.")
             if item["requirement_id"] not in requirement_ids:
                 raise ValueError("QA finding references an unknown requirement.")
@@ -147,7 +183,7 @@ class QASupervisor:
             for key in ("issue", "expected", "observed", "suggestion"):
                 if not isinstance(item[key], str) or not item[key].strip():
                     raise ValueError("QA finding text fields must be non-empty.")
-            path = item["file_path"]
+            path = item.get("file_path")
             if path is not None and path not in changed_files:
                 raise ValueError("QA finding references a file outside the inspected change set.")
             findings.append(ReviewFinding(
@@ -197,10 +233,37 @@ class QASupervisor:
                     )
                 project_files.append({"path": path, "content": read.content})
 
+            # Deterministic, non-executing Python syntax checks prevent the
+            # language model from inventing parser failures from valid source.
+            static_checks = []
+            for item in project_files:
+                if not item["path"].lower().endswith(".py"):
+                    continue
+                try:
+                    ast.parse(item["content"], filename=item["path"])
+                    static_checks.append({
+                        "check_id": "python-syntax",
+                        "path": item["path"],
+                        "status": "passed",
+                        "details": "Python AST parsing succeeded; this is not runtime or test evidence.",
+                    })
+                except SyntaxError as exc:
+                    static_checks.append({
+                        "check_id": "python-syntax",
+                        "path": item["path"],
+                        "status": "failed",
+                        "details": (
+                            f"SyntaxError at line {exc.lineno}, column {exc.offset}: "
+                            + str(exc.msg)[:300]
+                        ),
+                    })
+
             objective = {
-                "original_objective": task.objective,
+                "original_user_request_context": task.request_context[:12000],
+                "assigned_objective": task.objective,
                 "acceptance_criteria": list(task.acceptance_criteria),
             }
+            review_stage = "requirements analysis"
             first = self._call(
                 "You are an independent QA requirements analyst. Derive observable "
                 "requirements from the original user objective. Do not inspect implementation "
@@ -208,6 +271,7 @@ class QASupervisor:
                 "\"criterion\":\"observable requirement\"}]}. Preserve all explicit "
                 "constraints; do not invent new scope.",
                 json.dumps(objective, ensure_ascii=False),
+                validator=self._requirements,
             )
             requirements = self._requirements(first)
             review_input = {
@@ -215,7 +279,9 @@ class QASupervisor:
                 "requirements": [{"id": key, "criterion": value} for key, value in requirements],
                 "worker_summary": result.summary,
                 "changed_files": project_files,
+                "controller_static_checks": static_checks,
             }
+            review_stage = "implementation critique"
             second = self._call(
                 "You are an independent QA supervisor. Compare implementation evidence "
                 "against every requirement, using inspected files when present and the worker summary when the task is analysis-only. Do not claim implementation evidence that was not supplied. Return JSON only with exactly these keys: "
@@ -224,14 +290,31 @@ class QASupervisor:
                 "\"expected\":\"...\",\"observed\":\"...\","
                 "\"suggestion\":\"...\",\"file_path\":null}],"
                 "\"recommended_specialist\":null}. Use only supplied changed file paths. "
-                "Identify concrete gaps and actionable fixes. Do not claim tests passed.",
+                "Identify concrete gaps and actionable fixes. You have not executed code. "
+                "Treat controller_static_checks as authoritative for Python syntax: never "
+                "report a syntax error for a file whose python-syntax check passed, and report "
+                "one only when that check failed. Do not report import errors, test failures, "
+                "or runtime behavior as facts without explicit execution output. Static inspection "
+                "may describe a potential defect, but label it as potential and cite the exact "
+                "inspected file and construct. Do not mistake valid inline comments or ordinary "
+                "Python syntax for errors. Do not claim tests passed.",
                 json.dumps(review_input, ensure_ascii=False),
+                validator=lambda value: self._findings(
+                    value, {key for key, _ in requirements}, set(result.changed_files)
+                ),
             )
             second_findings, second_summary, second_specialist = self._findings(
                 second, {key for key, _ in requirements}, set(result.changed_files)
             )
             audit_input = {
-                **review_input,
+                "original_user_request_context": task.request_context[:12000],
+                "assigned_objective": task.objective,
+                "acceptance_criteria": list(task.acceptance_criteria),
+                "requirements": [
+                    {"id": key, "criterion": criterion}
+                    for key, criterion in requirements
+                ],
+                "changed_files": list(result.changed_files),
                 "initial_qa_summary": second_summary,
                 "initial_findings": [
                     {
@@ -245,22 +328,29 @@ class QASupervisor:
                     } for item in second_findings
                 ],
             }
+            review_stage = "final audit"
             third = self._call(
-                "Perform a final independent completeness audit of the QA critique. "
-                "Re-read the original objective and each requirement. Correct omissions, "
-                "false positives and weak suggestions. Return the same exact JSON schema "
-                "as the previous QA critique. An empty findings list means only that this "
-                "review found no code gap; it is NOT a test pass or release approval.",
+                "Audit the prior QA critique against the original objective and each "
+                "requirement. Preserve valid findings, remove false positives, and add "
+                "only clearly supported omissions. Return JSON only with summary, "
+                "findings, and optional recommended_specialist. If no actionable gap "
+                "remains, findings must be an empty list. Do not claim tests passed or "
+                "approve release. For Python syntax claims, use controller_static_checks "
+                "and never contradict a passed parse. For import, test, or runtime failure claims, "
+                "require explicit execution output. Preserve uncertainty when evidence is absent.",
                 json.dumps(audit_input, ensure_ascii=False),
+                validator=lambda value: self._findings(
+                    value, {key for key, _ in requirements}, set(result.changed_files)
+                ),
             )
             findings, summary, specialist = self._findings(
                 third, {key for key, _ in requirements}, set(result.changed_files)
             )
             specialist = specialist or second_specialist
-        except (ProviderError, ValueError, TypeError):
+        except (ProviderError, ValueError, TypeError) as exc:
             return QAReview(
                 task.task_id, ReviewStatus.BLOCKED, (), (),
-                "QA analysis could not complete reliably; no pass decision was made.",
+                f"QA {review_stage} failed validation ({type(exc).__name__}): {str(exc)[:160]}. No pass decision was made.",
                 None,
             )
 

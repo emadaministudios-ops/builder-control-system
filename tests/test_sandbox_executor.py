@@ -76,6 +76,22 @@ class SandboxExecutorTests(unittest.TestCase):
         self.assertIsInstance(args[0], tuple)
         self.assertFalse(kwargs["shell"])
         self.assertIn("--network", args[0])
+        mount = args[0][args[0].index("--mount") + 1]
+        self.assertTrue(mount.endswith(",readonly"))
+
+    def test_controller_can_enable_workspace_writes_for_artifact_packaging(self):
+        process = FakeProcess(stdout=b"packaged")
+        popen = Mock(return_value=process)
+        executor = DockerSandboxExecutor(
+            workspace=self.workspace, context=self.context, approvals=self.approvals,
+            docker_executable="docker", image="python:3.12-slim",
+            allowed_images=frozenset({"python:3.12-slim"}),
+            read_only_workspace=False, popen_factory=popen,
+        )
+        result = executor.execute("package-1", ("python", "-c", "print('ok')"))
+        self.assertEqual(result.status, "completed")
+        mount = popen.call_args.args[0][popen.call_args.args[0].index("--mount") + 1]
+        self.assertFalse(mount.endswith(",readonly"))
 
     def test_supervised_execution_waits_for_exact_human_approval(self):
         supervised = PolicyContext(
@@ -121,6 +137,34 @@ class SandboxExecutorTests(unittest.TestCase):
             "same-id", actor_id="owner-1", actor_type=ActorType.HUMAN, approved=True
         )
         changed = executor.execute("same-id", ("python", "-c", "print('different')"))
+        self.assertEqual(changed.status, "blocked")
+        popen.assert_not_called()
+
+    def test_changed_workspace_mount_mode_cannot_reuse_approval(self):
+        supervised = PolicyContext(
+            mode=OperatingMode.SUPERVISED, task_id="task-1", worker_id="qa-1",
+            workspace_id="ws-1", expected_workspace_id="ws-1",
+            task_active=True, worker_active=True,
+            task_capabilities=frozenset({"tests.run"}),
+            worker_capabilities=frozenset({"tests.run"}),
+        )
+        popen = Mock(return_value=FakeProcess())
+        readonly = DockerSandboxExecutor(
+            workspace=self.workspace, context=supervised, approvals=self.approvals,
+            docker_executable="docker", image="python:3.12-slim",
+            allowed_images=frozenset({"python:3.12-slim"}), popen_factory=popen,
+        )
+        readonly.execute("same-mount", ("python", "-m", "pytest"))
+        self.approvals.decide(
+            "same-mount", actor_id="owner-1", actor_type=ActorType.HUMAN, approved=True
+        )
+        writable = DockerSandboxExecutor(
+            workspace=self.workspace, context=supervised, approvals=self.approvals,
+            docker_executable="docker", image="python:3.12-slim",
+            allowed_images=frozenset({"python:3.12-slim"}),
+            read_only_workspace=False, popen_factory=popen,
+        )
+        changed = writable.execute("same-mount", ("python", "-m", "pytest"))
         self.assertEqual(changed.status, "blocked")
         popen.assert_not_called()
 

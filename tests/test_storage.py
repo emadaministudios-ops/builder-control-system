@@ -21,7 +21,8 @@ class SQLiteOrchestrationStoreTests(unittest.TestCase):
     def record(self, state=TaskState.QUEUED):
         now = datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc)
         task = WorkerTask("task-1", "parent-1", "builder", "Build feature",
-                          ("Tests pass",), ("evidence:1",), 1)
+                          ("Tests pass",), ("evidence:1",), 1,
+                          request_context="Original user request: Build feature.")
         result = None if state == TaskState.QUEUED else WorkerResult(
             WorkerResultStatus.COMPLETED, "Finished", ("src/app.py",),
             ("evidence:2",), (),
@@ -92,9 +93,13 @@ class SQLiteOrchestrationStoreTests(unittest.TestCase):
             path = Path(folder) / "bcs.sqlite3"
             store = SQLiteOrchestrationStore(path)
             store.save_task(self.record())
-            raw = sqlite3.connect(path).execute(
-                "SELECT payload FROM orchestration_tasks"
-            ).fetchone()[0]
+            raw_connection = sqlite3.connect(path)
+            try:
+                raw = raw_connection.execute(
+                    "SELECT payload FROM orchestration_tasks"
+                ).fetchone()[0]
+            finally:
+                raw_connection.close()
             parsed = json.loads(raw)
             self.assertEqual(parsed["version"], 1)
             self.assertIn("task", parsed)
@@ -366,6 +371,77 @@ class SQLiteOrchestrationStoreTests(unittest.TestCase):
                     job_id="job-idempotent", task_ids=("task-b",),
                     requested_by="owner", now=now,
                 )
+            store.close()
+
+    def test_build_request_job_can_be_queued_before_planning(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "jobs.sqlite3")
+            now = datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc)
+            job = store.enqueue_execution_job(
+                job_id="job-build-request",
+                task_ids=(),
+                requested_by="owner",
+                now=now,
+                job_type="build_request",
+                metadata={
+                    "objective": "Create a downloadable PDF artifact.",
+                    "acceptance_criteria": ["PDF exists", "PDF contains source"],
+                },
+            )
+            self.assertEqual(job["state"], "queued")
+            self.assertEqual(job["task_ids"], ())
+            self.assertEqual(job["metadata"]["objective"], "Create a downloadable PDF artifact.")
+            store.close()
+
+    def test_execution_job_persists_planned_tasks_only_for_current_lease_owner(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "jobs.sqlite3")
+            now = datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc)
+            store.enqueue_execution_job(
+                job_id="job-plan-persist", task_ids=(), requested_by="owner",
+                now=now, job_type="build_request",
+                metadata={"objective": "Build a test project", "acceptance_criteria": []},
+            )
+            claimed = store.claim_next_execution_job(
+                worker_id="runner-a", now=now, lease_seconds=30,
+            )
+            self.assertFalse(store.persist_execution_job_tasks(
+                job_id="job-plan-persist", worker_id="runner-b", attempt=1,
+                task_ids=("task-a",), now=now,
+            ))
+            self.assertTrue(store.persist_execution_job_tasks(
+                job_id="job-plan-persist", worker_id="runner-a", attempt=claimed["attempt"],
+                task_ids=("task-a", "task-b"), now=now,
+            ))
+            self.assertEqual(store.get_execution_job("job-plan-persist")["task_ids"],
+                             ("task-a", "task-b"))
+            reclaimed = store.claim_next_execution_job(
+                worker_id="runner-b", now=now + timedelta(seconds=31), lease_seconds=30,
+            )
+            self.assertEqual(reclaimed["attempt"], 2)
+            self.assertEqual(reclaimed["task_ids"], ("task-a", "task-b"))
+            self.assertFalse(store.persist_execution_job_tasks(
+                job_id="job-plan-persist", worker_id="runner-a", attempt=claimed["attempt"],
+                task_ids=("different-task",), now=now + timedelta(seconds=32),
+            ))
+            store.close()
+
+
+    def test_execution_job_claim_filters_by_type_and_exclusions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "jobs.sqlite3")
+            now = datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc)
+            store.enqueue_execution_job(job_id="qa-first", task_ids=("i-1",), requested_by="owner", now=now, job_type="integration_qa")
+            store.enqueue_execution_job(job_id="build-second", task_ids=(), requested_by="owner", now=now, job_type="build_request")
+            store.enqueue_execution_job(job_id="tasks-third", task_ids=("t-1",), requested_by="owner", now=now, job_type="tasks")
+            build = store.claim_next_execution_job(worker_id="builder", now=now, lease_seconds=30, job_type="build_request")
+            self.assertEqual(build["job_id"], "build-second")
+            qa = store.claim_next_execution_job(worker_id="qa-agent", now=now, lease_seconds=30, exclude_job_types=("tasks", "build_request"))
+            self.assertEqual(qa["job_id"], "qa-first")
+            normal = store.claim_next_execution_job(worker_id="normal", now=now, lease_seconds=30, exclude_job_types=("integration_qa",))
+            self.assertEqual(normal["job_id"], "tasks-third")
+            with self.assertRaises(StorageError):
+                store.claim_next_execution_job(worker_id="bad", now=now, lease_seconds=30, exclude_job_types=("unknown",))
             store.close()
 
     def test_memory_database_supported(self):

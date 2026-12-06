@@ -61,6 +61,7 @@ class OrchestratorTests(unittest.TestCase):
         first = o.create_task(
             task_id="first", objective="Prepare contract",
             acceptance_criteria=["Contract is ready."],
+            request_context="Original request: prepare a contract.",
         )
         second = o.create_task(
             task_id="second", objective="Implement against contract",
@@ -71,7 +72,7 @@ class OrchestratorTests(unittest.TestCase):
         o.register_worker(
             worker_id="builder", role="builder",
             handler=lambda task: (
-                seen.append(task.task_id)
+                seen.append((task.task_id, task.request_context))
                 or WorkerResult(WorkerResultStatus.COMPLETED, "done")
             ),
         )
@@ -82,7 +83,10 @@ class OrchestratorTests(unittest.TestCase):
         o.dispatch(first.task.task_id)
         completed = o.dispatch(second.task.task_id)
         self.assertEqual(completed.state, TaskState.COMPLETED)
-        self.assertEqual(seen, ["first", "second"])
+        self.assertEqual(seen, [
+            ("first", "Original request: prepare a contract."),
+            ("second", ""),
+        ])
 
     def test_dependent_worker_receives_verified_prerequisite_outputs(self):
         o = Orchestrator()

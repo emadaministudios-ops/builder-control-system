@@ -47,29 +47,31 @@ class TokenAuthenticator:
 
     @classmethod
     def from_environment(cls, variable: str = "BCS_API_TOKEN_HASHES") -> "TokenAuthenticator":
-        raw = os.environ.get(variable, "")
-        if not raw.strip():
-            return cls({})
-        try:
-            entries = json.loads(raw)
-            if not isinstance(entries, list):
-                raise ValueError("Token configuration must be a JSON array.")
-            mapped = {}
-            for item in entries:
-                if not isinstance(item, dict):
-                    raise ValueError("Each token configuration entry must be an object.")
-                digest = item["token_sha256"]
-                principal = Principal(
-                    actor_id=item["actor_id"],
-                    actor_type=ActorType(item["actor_type"]),
-                    scopes=frozenset(item["scopes"]),
-                )
-                if digest in mapped:
-                    raise ValueError("Duplicate token digest configuration.")
-                mapped[digest] = principal
-            return cls(mapped)
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-            raise ValueError("BCS API token configuration is invalid.") from exc
+        """Load primary and additive token sets without overwriting existing principals."""
+        mapped = {}
+        for env_name in (variable, variable + "_EXTRA"):
+            raw = os.environ.get(env_name, "")
+            if not raw.strip():
+                continue
+            try:
+                entries = json.loads(raw)
+                if not isinstance(entries, list):
+                    raise ValueError("Token configuration must be a JSON array.")
+                for item in entries:
+                    if not isinstance(item, dict):
+                        raise ValueError("Each token configuration entry must be an object.")
+                    digest = item["token_sha256"]
+                    principal = Principal(
+                        actor_id=item["actor_id"],
+                        actor_type=ActorType(item["actor_type"]),
+                        scopes=frozenset(item["scopes"]),
+                    )
+                    if digest in mapped:
+                        raise ValueError("Duplicate token digest configuration.")
+                    mapped[digest] = principal
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise ValueError("BCS API token configuration is invalid.") from exc
+        return cls(mapped)
 
     @property
     def configured(self) -> bool:

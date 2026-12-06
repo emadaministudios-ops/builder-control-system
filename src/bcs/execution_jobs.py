@@ -7,14 +7,31 @@ Task/workspace idempotency and operator review remain important.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 import threading
 import time
 from uuid import uuid4
 
 
+def _safe_failure_summary(exc: Exception) -> str:
+    """Return an actionable bounded error without exposing common credential forms."""
+    message = str(exc).strip() or "No additional diagnostic was provided."
+    message = re.sub(
+        r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+",
+        "Bearer [redacted]",
+        message,
+    )
+    message = re.sub(
+        r"(?i)\b(api[_-]?key|token|secret|password)\b(\s*[:=]\s*)[^\s,;]+",
+        r"\1\2[redacted]",
+        message,
+    )
+    return f"{type(exc).__name__}: {message[:1200]}"
+
+
 class ExecutionJobService:
     def __init__(self, store, scheduler, *, execution_handler=None, worker_id=None, lease_seconds=300,
-                 poll_seconds=0.5):
+                 poll_seconds=0.5, excluded_job_types=()):
         if not callable(getattr(store, "enqueue_execution_job", None)):
             raise TypeError("A durable execution-job store is required.")
         if not callable(getattr(scheduler, "dispatch_plan", None)):
@@ -23,6 +40,12 @@ class ExecutionJobService:
             raise ValueError("lease_seconds must be between 15 and 86400.")
         if not isinstance(poll_seconds, (int, float)) or not 0.05 <= poll_seconds <= 30:
             raise ValueError("poll_seconds must be between 0.05 and 30.")
+        excluded = tuple(excluded_job_types)
+        allowed_job_types = {"tasks", "integration_qa", "build_request"}
+        if (len(set(excluded)) != len(excluded)
+            or any(item not in allowed_job_types for item in excluded)):
+            raise ValueError("excluded_job_types contains an unsupported or duplicate job type.")
+        self.excluded_job_types = excluded
         self.store = store
         self.scheduler = scheduler
         if execution_handler is not None and not callable(execution_handler):
@@ -69,7 +92,8 @@ class ExecutionJobService:
     def run_once(self):
         now = datetime.now(timezone.utc)
         job = self.store.claim_next_execution_job(
-            worker_id=self.worker_id, now=now, lease_seconds=self.lease_seconds
+            worker_id=self.worker_id, now=now, lease_seconds=self.lease_seconds,
+            exclude_job_types=self.excluded_job_types,
         )
         if job is None:
             return None
@@ -115,11 +139,11 @@ class ExecutionJobService:
             fully_completed = sum(
                 item.get("state") == "completed"
                 and item.get("qa", {}).get("status", "not_configured")
-                not in {"blocked", "repair_required", "failed", "error", "not_assessed"}
+                not in {"blocked", "repair_required", "failed", "error", "not_assessed", "queued_remote"}
                 for item in outcomes
             )
             state = "completed" if fully_completed == len(outcomes) else (
-                "partial" if worker_completed and job.get("job_type", "tasks") == "tasks"
+                "partial" if worker_completed and job.get("job_type", "tasks") in {"tasks", "build_request"}
                 else "failed"
             )
             self.store.complete_execution_job(
@@ -131,7 +155,7 @@ class ExecutionJobService:
             self.store.fail_execution_job(
                 job_id=job["job_id"], worker_id=self.worker_id,
                 attempt=job["attempt"],
-                error=f"{type(exc).__name__}: execution failed; inspect task history.",
+                error=_safe_failure_summary(exc),
                 now=datetime.now(timezone.utc),
             )
         finally:

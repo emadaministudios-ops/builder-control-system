@@ -1,11 +1,13 @@
 """HTTP API tests: authentication, scopes and approval identity boundaries."""
 import hashlib
+import os
 import sys
 import tempfile
 import time
 import subprocess
 import zipfile
 from io import BytesIO
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -190,6 +192,300 @@ class BCSAPITests(unittest.TestCase):
         self.assertEqual(allowed.status_code, 200)
         self.assertEqual(allowed.json(), {"integrations": []})
 
+        integration = {
+            "integration_id": "integration-safe",
+            "status": "awaiting_qa",
+            "path": "E:\\private\\worktrees\\integration-safe",
+            "branch": "bcs/integration/integration-safe",
+        }
+        with patch.object(self.runtime, "integration_history", return_value=[integration]):
+            app = create_app(
+                runtime=self.runtime,
+                authenticator=self.client.app.state.bcs_authenticator,
+                git_manager=object(),
+            )
+            with TestClient(app) as client:
+                listed = client.get(
+                    "/v1/integrations",
+                    headers={"Authorization": f"Bearer {self.human_token}"},
+                )
+        self.assertEqual(listed.status_code, 200)
+        self.assertNotIn("path", listed.json()["integrations"][0])
+        self.assertEqual(
+            listed.json()["integrations"][0]["download_url"],
+            "/v1/integrations/integration-safe/download",
+        )
+
+    def test_human_can_create_isolated_integration(self):
+        manager = object()
+        result = SimpleNamespace(
+            integration_id="integration-test",
+            branch="bcs/integration/test",
+            status="awaiting_qa",
+            included_groups=("group-a",),
+            commit_sha="a" * 40,
+            conflicts=(),
+            reason="Integrated on an isolated branch.",
+        )
+        with patch.object(self.runtime, "integrate_completed_work", return_value=result) as integrate:
+            app = create_app(
+                runtime=self.runtime,
+                authenticator=self.client.app.state.bcs_authenticator,
+                git_manager=manager,
+            )
+            with TestClient(app) as client:
+                response = client.post(
+                    "/v1/integrations",
+                    headers={"Authorization": f"Bearer {self.human_token}"},
+                    json={
+                        "integration_id": "integration-test",
+                        "workspace_group_ids": ["group-a"],
+                    },
+                )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["integration"]["status"], "awaiting_qa")
+        self.assertEqual(
+            response.json()["integration"]["download_url"],
+            "/v1/integrations/integration-test/download",
+        )
+        integrate.assert_called_once()
+        self.assertEqual(integrate.call_args.kwargs["workspace_group_ids"], ["group-a"])
+
+    def test_successful_qa_workflow_automatically_integrates_completed_work(self):
+        integration = SimpleNamespace(
+            integration_id="build-job-test",
+            branch="bcs/integration/build-job-test",
+            status="awaiting_qa",
+            included_groups=("group-a",),
+            commit_sha="c" * 40,
+            conflicts=(),
+            reason="Integrated.",
+        )
+        snapshot = SimpleNamespace(tasks=[
+            SimpleNamespace(task=SimpleNamespace(
+                task_id="task-a", workspace_group_id="group-a"
+            )),
+            SimpleNamespace(task=SimpleNamespace(
+                task_id="task-requirements", workspace_group_id="group-requirements"
+            )),
+            SimpleNamespace(task=SimpleNamespace(
+                task_id="task-qa", workspace_group_id="group-qa"
+            )),
+        ])
+        self.runtime.orchestrator.create_task(
+            task_id="task-a", objective="Create Sakhile DOCX",
+            acceptance_criteria=("Sakhile is the heading.",), role="builder",
+        )
+        with patch.object(self.runtime.providers, "provider_ids", return_value=("fake",)):
+            with patch.object(self.runtime, "create_qa_supervisor", return_value=object()):
+                with patch.object(
+                    self.runtime,
+                    "execute_plan_with_qa",
+                    return_value=[
+                        {
+                            "task_id": "task-a",
+                            "state": "completed",
+                            "result": {"changed_files": ["Sakhile_Document.docx"]},
+                            "qa": {"status": "source_review_complete"},
+                        },
+                        {
+                            "task_id": "task-requirements",
+                            "state": "completed",
+                            "result": {"changed_files": []},
+                            "qa": {"status": "not_applicable"},
+                        },
+                        {
+                            "task_id": "task-qa",
+                            "state": "completed",
+                            "result": {"changed_files": []},
+                            "qa": {"status": "not_applicable"},
+                        },
+                    ],
+                ):
+                    with patch.object(
+                        self.runtime.orchestrator, "snapshot", return_value=snapshot
+                    ):
+                        with patch.object(
+                            self.runtime, "integrate_completed_work", return_value=integration
+                        ) as integrate:
+                            assessment = {
+                                "status": "passed",
+                                "commit_sha": "c" * 40,
+                                "qa_run_id": "qa-run-test",
+                                "executed_check_count": 1,
+                                "evidence_refs": ("ev-docx",),
+                                "checks": ({"check_id": "docx-integrity", "status": "passed"},),
+                            }
+                            with patch.object(
+                                self.runtime, "run_executable_qa",
+                                return_value=SimpleNamespace(
+                                    status=SimpleNamespace(value="passed"), checks=[]
+                                ),
+                            ) as package_docx:
+                                with patch.object(
+                                    self.runtime, "run_integration_qa", return_value=None
+                                ) as run_qa:
+                                    with patch.object(
+                                        self.runtime, "integration_qa_history", return_value=[assessment]
+                                    ):
+                                        with patch.dict("os.environ", {
+                                            "BCS_QA_PROFILES_JSON": (
+                                                '{"docx-integrity":[{"check_id":"docx-integrity",'
+                                                '"name":"DOCX integrity","argv":["python",'
+                                                '"/opt/bcs/qa_scripts/docx_integrity.py","/workspace"]}]}'
+                                            ),
+                                            "BCS_QA_DOCKER_IMAGE": "bcs-qa-python:3.14",
+                                            "BCS_QA_ALLOWED_IMAGES": "bcs-qa-python:3.14",
+                                            "BCS_QA_ALLOWED_EXECUTABLES": "python",
+                                            "BCS_QA_MODE": "autonomous",
+                                        }):
+                                            app = create_app(
+                                                runtime=self.runtime,
+                                                authenticator=self.client.app.state.bcs_authenticator,
+                                                git_manager=SimpleNamespace(workspace_for_task=lambda task: None),
+                                            )
+                                            outcomes = app.state.bcs_execution_jobs.execution_handler({
+                                                "job_type": "tasks",
+                                                "task_ids": ["task-a"],
+                                                "job_id": "job-test",
+                                            })
+                            package_docx.assert_called_once()
+                            run_qa.assert_called_once()
+        self.assertEqual(outcomes[-1]["worker_id"], "git-integration")
+        self.assertEqual(outcomes[-1]["state"], "completed")
+        self.assertEqual(outcomes[-1]["qa"]["status"], "passed")
+        self.assertEqual(outcomes[-1]["qa"]["executed_checks"], 1)
+        self.assertEqual(
+            outcomes[-1]["result"]["download_url"],
+            "/v1/integrations/build-job-test/download",
+        )
+        integrate.assert_called_once_with(
+            manager=app.state.bcs_git_manager,
+            integration_id="build-job-test",
+            workspace_group_ids=["group-a"],
+        )
+
+    def test_build_automatically_queues_remote_qa_instead_of_running_railway_docker(self):
+        integration = SimpleNamespace(
+            integration_id="build-job-remote-qa",
+            branch="bcs/integration/remote-qa",
+            status="awaiting_qa",
+            included_groups=("group-a",),
+            commit_sha="d" * 40,
+            conflicts=(),
+            reason="Integrated.",
+        )
+        snapshot = SimpleNamespace(tasks=[
+            SimpleNamespace(task=SimpleNamespace(
+                task_id="task-remote", workspace_group_id="group-a"
+            )),
+        ])
+        self.runtime.orchestrator.create_task(
+            task_id="task-remote", objective="Create a Python utility",
+            acceptance_criteria=("Include unit tests.",), role="builder",
+        )
+        env = {
+            "BCS_QA_REMOTE_AGENT_ENABLED": "true",
+            "BCS_QA_PROFILES_JSON": (
+                '{"python-unit-tests":[{"check_id":"pytest","name":"Python tests",'
+                '"argv":["python","-B","-m","pytest","-q"]}]}'
+            ),
+            "BCS_QA_ALLOWED_EXECUTABLES": "python",
+            "BCS_QA_DOCKER_IMAGE": "bcs-qa-python:3.14",
+            "BCS_QA_ALLOWED_IMAGES": "bcs-qa-python:3.14",
+        }
+        with patch.object(self.runtime.providers, "provider_ids", return_value=("fake",)):
+            with patch.object(self.runtime, "create_qa_supervisor", return_value=object()):
+                with patch.object(self.runtime, "execute_plan_with_qa", return_value=[{
+                    "task_id": "task-remote",
+                    "state": "completed",
+                    "result": {"changed_files": ["app.py", "tests/test_app.py"]},
+                    "qa": {"status": "source_review_complete"},
+                }]):
+                    with patch.object(self.runtime.orchestrator, "snapshot", return_value=snapshot):
+                        with patch.object(self.runtime, "integrate_completed_work", return_value=integration):
+                            with patch.object(self.runtime, "run_integration_qa") as local_qa:
+                                with patch.dict(os.environ, env, clear=False):
+                                    app = create_app(
+                                        runtime=self.runtime,
+                                        authenticator=self.client.app.state.bcs_authenticator,
+                                        git_manager=SimpleNamespace(
+                                            workspace_for_task=lambda task: None,
+                                        ),
+                                    )
+                                    try:
+                                        outcomes = app.state.bcs_execution_jobs.execution_handler({
+                                            "job_id": "build-job-parent",
+                                            "job_type": "build_request",
+                                            "task_ids": ["task-remote"],
+                                            "requested_by": "owner-configured",
+                                            "attempt": 1,
+                                            "metadata": {"objective": "Create a Python utility"},
+                                        })
+                                        queued = self.runtime.store.list_execution_jobs(
+                                            requested_by="owner-configured"
+                                        )
+                                    finally:
+                                        app.state.bcs_execution_jobs.stop(timeout=2)
+        local_qa.assert_not_called()
+        self.assertEqual(outcomes[-1]["qa"]["status"], "queued_remote")
+        self.assertIn("qa_job_id", outcomes[-1]["qa"])
+        remote_jobs = [item for item in queued if item["job_type"] == "integration_qa"]
+        self.assertEqual(len(remote_jobs), 1)
+        self.assertEqual(remote_jobs[0]["state"], "queued")
+        self.assertEqual(remote_jobs[0]["metadata"]["integration_id"], integration.integration_id)
+        self.assertEqual(remote_jobs[0]["metadata"]["commit_sha"], integration.commit_sha)
+        self.assertEqual(remote_jobs[0]["metadata"]["profile_ids"], ["python-unit-tests"])
+
+    def test_worker_cannot_create_integration(self):
+        app = create_app(
+            runtime=self.runtime,
+            authenticator=self.client.app.state.bcs_authenticator,
+            git_manager=object(),
+        )
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/integrations",
+                headers={"Authorization": f"Bearer {self.worker_token}"},
+                json={"integration_id": "integration-test", "workspace_group_ids": ["group-a"]},
+            )
+        self.assertEqual(response.status_code, 403)
+
+    def test_integration_download_is_confined_and_excludes_secrets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            worktrees = root / "worktrees"
+            checkout = worktrees / "integration-test"
+            checkout.mkdir(parents=True)
+            (checkout / "README.md").write_text("generated project", encoding="utf-8")
+            (checkout / ".env").write_text("SECRET=value", encoding="utf-8")
+            def fake_git(args, cwd=None):
+                output = "b" * 40 + chr(10) if args[0] == "rev-parse" else ""
+                return SimpleNamespace(stdout=output)
+
+            manager = SimpleNamespace(worktree_root=worktrees, _run=fake_git)
+            integration = {
+                "integration_id": "integration-test",
+                "path": str(checkout),
+                "status": "awaiting_qa",
+                "commit_sha": "b" * 40,
+            }
+            with patch.object(self.runtime, "integration_history", return_value=[integration]):
+                app = create_app(
+                    runtime=self.runtime,
+                    authenticator=self.client.app.state.bcs_authenticator,
+                    git_manager=manager,
+                )
+                with TestClient(app) as client:
+                    response = client.get(
+                        "/v1/integrations/integration-test/download",
+                        headers={"Authorization": f"Bearer {self.human_token}"},
+                    )
+            self.assertEqual(response.status_code, 200)
+            with zipfile.ZipFile(BytesIO(response.content)) as archive:
+                self.assertIn("README.md", archive.namelist())
+                self.assertNotIn(".env", archive.namelist())
+
     def test_promotion_api_requires_human_and_trusted_server_git_manager(self):
         worker = self.client.post(
             "/v1/integrations/example/promotion-requests",
@@ -259,7 +555,7 @@ class BCSAPITests(unittest.TestCase):
             self.assertEqual(hidden.status_code, 404)
 
 
-    def test_build_exposes_bounded_planning_diagnostic(self):
+    def test_build_queues_planning_and_records_failure_in_job_history(self):
         def fail_planning(objective, criteria):
             raise ValueError("Planner response was not valid JSON.")
 
@@ -269,18 +565,44 @@ class BCSAPITests(unittest.TestCase):
             headers={"Authorization": f"Bearer {self.human_token}"},
             json={"objective": "Build a small app."},
         )
-        self.assertEqual(response.status_code, 422)
-        self.assertIn("Planner response was not valid JSON.", response.json()["detail"])
-        self.assertNotIn("Traceback", response.json()["detail"])
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()["planning"], "queued")
+        job_id = response.json()["job"]["job_id"]
+        deadline = time.monotonic() + 5
+        status_response = self.client.get(
+            f"/v1/execution-jobs/{job_id}",
+            headers={"Authorization": f"Bearer {self.human_token}"},
+        )
+        while status_response.status_code == 200 and status_response.json()["job"]["state"] in {"queued", "running"} and time.monotonic() < deadline:
+            time.sleep(0.05)
+            status_response = self.client.get(
+                f"/v1/execution-jobs/{job_id}",
+                headers={"Authorization": f"Bearer {self.human_token}"},
+            )
+        self.assertEqual(status_response.json()["job"]["state"], "failed")
+        self.assertIn("Planner response was not valid JSON.", status_response.json()["job"]["error"])
 
-    def test_build_reports_missing_model_provider_as_service_unavailable(self):
+    def test_build_without_model_provider_is_accepted_then_fails_actionably(self):
         response = self.client.post(
             "/v1/builds",
             headers={"Authorization": f"Bearer {self.human_token}"},
             json={"objective": "Build a small app."},
         )
-        self.assertEqual(response.status_code, 503)
-        self.assertIn("server-side provider credentials", response.json()["detail"])
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()["planning"], "queued")
+        job_id = response.json()["job"]["job_id"]
+        deadline = time.monotonic() + 5
+        status_response = self.client.get(
+            f"/v1/execution-jobs/{job_id}",
+            headers={"Authorization": f"Bearer {self.human_token}"},
+        )
+        while status_response.status_code == 200 and status_response.json()["job"]["state"] in {"queued", "running"} and time.monotonic() < deadline:
+            time.sleep(0.05)
+            status_response = self.client.get(
+                f"/v1/execution-jobs/{job_id}",
+                headers={"Authorization": f"Bearer {self.human_token}"},
+            )
+        self.assertEqual(status_response.json()["job"]["state"], "failed")
 
     def test_human_can_submit_one_request_brain_build_job(self):
         class FakePlannerProvider:
@@ -307,7 +629,8 @@ class BCSAPITests(unittest.TestCase):
             json={"objective": "Build a simple module.", "acceptance_criteria": ["The module is created."]},
         )
         self.assertEqual(response.status_code, 202)
-        self.assertEqual(len(response.json()["task_ids"]), 1)
+        self.assertEqual(response.json()["planning"], "queued")
+        self.assertNotIn("task_ids", response.json())
         job_id = response.json()["job"]["job_id"]
         deadline = time.monotonic() + 5
         status_response = self.client.get(
@@ -321,6 +644,13 @@ class BCSAPITests(unittest.TestCase):
                 headers={"Authorization": f"Bearer {self.human_token}"},
             )
         self.assertEqual(status_response.json()["job"]["state"], "completed")
+        persisted_job = self.runtime.store.get_execution_job(job_id)
+        self.assertGreaterEqual(len(persisted_job["task_ids"]), 1)
+        self.assertTrue(any(
+            self.runtime.orchestrator.get_task(task_id).task.objective
+            == "Build the requested module."
+            for task_id in persisted_job["task_ids"]
+        ))
 
 
     def test_human_can_enqueue_server_profiled_integration_qa(self):
@@ -405,7 +735,10 @@ class BCSAPITests(unittest.TestCase):
             volume = Path(folder)
             with patch.dict(
                 "os.environ",
-                {"RAILWAY_VOLUME_MOUNT_PATH": str(volume)},
+                {
+                    "RAILWAY_VOLUME_MOUNT_PATH": str(volume),
+                    "PATH": os.environ.get("PATH", ""),
+                },
                 clear=True,
             ):
                 manager = _git_manager_from_environment()
@@ -431,6 +764,7 @@ class BCSAPITests(unittest.TestCase):
                 {
                     "BCS_GIT_REPOSITORY_ROOT": str(repository),
                     "BCS_GIT_WORKTREE_ROOT": str(worktrees),
+                    "PATH": os.environ.get("PATH", ""),
                 },
                 clear=True,
             ):
@@ -458,6 +792,116 @@ class BCSAPITests(unittest.TestCase):
             json={"approved": True, "actor_type": "human"},
         )
         self.assertEqual(response.status_code, 422)
+
+
+    def test_remote_qa_agent_claims_only_queued_integration_qa_and_renews_lease(self):
+        agent_token = "remote-qa-agent-test-secret"
+        agent = Principal("qa-agent-test", ActorType.WORKER, frozenset({"qa:agent", "tasks:read"}))
+        auth = TokenAuthenticator({hashlib.sha256(agent_token.encode()).hexdigest(): agent})
+        env = {
+            "BCS_QA_REMOTE_AGENT_ENABLED": "true",
+            "BCS_QA_PROFILES_JSON": (
+                '{"python-unit":[{"check_id":"unit","name":"Unit tests","argv":["python","-m","pytest"]}],'
+                '"python-style":[{"check_id":"style","name":"Style check","argv":["python","-m","compileall"]}]}'
+            ),
+            "BCS_QA_ALLOWED_EXECUTABLES": "python",
+            "BCS_QA_DOCKER_IMAGE": "bcs-qa-python:3.14",
+            "BCS_QA_ALLOWED_IMAGES": "bcs-qa-python:3.14",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            app = create_app(runtime=self.runtime, authenticator=auth)
+        now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+        self.runtime.store.enqueue_execution_job(
+            job_id="remote-qa-api-job", task_ids=("integration-api",), requested_by="owner",
+            now=now, job_type="integration_qa",
+            metadata={"integration_id": "integration-api", "profile_ids": ["python-unit", "python-style"], "commit_sha": "b" * 40},
+        )
+        integration = {"integration_id": "integration-api", "status": "awaiting_qa", "commit_sha": "b" * 40}
+        with patch.object(self.runtime, "integration_history", return_value=[integration]):
+            with TestClient(app) as client:
+                headers = {"Authorization": f"Bearer {agent_token}"}
+                response = client.get("/v1/qa-agent/jobs/next", headers=headers)
+                self.assertEqual(response.status_code, 200)
+                job = response.json()["job"]
+                self.assertEqual(job["job_id"], "remote-qa-api-job")
+                self.assertEqual(job["checks"][0]["argv"], ["python", "-m", "pytest"])
+                self.assertEqual(job["checks"][1]["check_id"], "style")
+                heartbeat = client.post(
+                    "/v1/qa-agent/jobs/remote-qa-api-job/heartbeat",
+                    headers=headers, json={"attempt": job["attempt"]},
+                )
+                self.assertEqual(heartbeat.status_code, 200)
+                self.assertTrue(heartbeat.json()["renewed"])
+                self.assertEqual(client.get("/health").json()["executable_qa"], "remote_runner_ready")
+
+    def test_remote_qa_agent_result_is_rebuilt_from_trusted_profile_and_persisted(self):
+        agent_token = "remote-qa-result-test-secret"
+        agent = Principal("qa-agent-result", ActorType.WORKER, frozenset({"qa:agent", "tasks:read"}))
+        auth = TokenAuthenticator({hashlib.sha256(agent_token.encode()).hexdigest(): agent})
+        env = {
+            "BCS_QA_REMOTE_AGENT_ENABLED": "true",
+            "BCS_QA_PROFILES_JSON": (
+                '{"python-unit":[{"check_id":"unit","name":"Unit tests","argv":["python","-m","pytest"]}],'
+                '"python-style":[{"check_id":"style","name":"Style check","argv":["python","-m","compileall"]}]}'
+            ),
+            "BCS_QA_ALLOWED_EXECUTABLES": "python",
+            "BCS_QA_DOCKER_IMAGE": "bcs-qa-python:3.14",
+            "BCS_QA_ALLOWED_IMAGES": "bcs-qa-python:3.14",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            app = create_app(runtime=self.runtime, authenticator=auth)
+        now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+        self.runtime.store.enqueue_execution_job(
+            job_id="remote-qa-result-job", task_ids=("integration-result",), requested_by="owner",
+            now=now, job_type="integration_qa",
+            metadata={"integration_id": "integration-result", "profile_ids": ["python-unit", "python-style"], "commit_sha": "c" * 40},
+        )
+        integration = {"integration_id": "integration-result", "status": "awaiting_qa",
+                       "commit_sha": "c" * 40, "included_groups": ["group-a"]}
+        task = SimpleNamespace(task=SimpleNamespace(workspace_group_id="group-a", task_id="task-a"))
+        snapshot = SimpleNamespace(tasks=[task])
+        with patch.object(self.runtime, "integration_history", return_value=[integration]), \
+             patch.object(self.runtime.orchestrator, "snapshot", return_value=snapshot), \
+             patch.object(self.runtime, "_attach_qa_report_to_integration") as attach:
+            with TestClient(app) as client:
+                headers = {"Authorization": f"Bearer {agent_token}"}
+                claimed = client.get("/v1/qa-agent/jobs/next", headers=headers).json()["job"]
+                started = now.isoformat()
+                finished = (__import__("datetime").datetime.now(__import__("datetime").timezone.utc)).isoformat()
+                response = client.post(
+                    "/v1/qa-agent/jobs/remote-qa-result-job/result", headers=headers,
+                    json={"attempt": claimed["attempt"], "commit_sha": "c" * 40,
+                          "started_at": started, "finished_at": finished,
+                          "checks": [
+                              {"check_id": "unit", "exit_code": 0,
+                               "stdout": "1 passed", "stderr": "", "timed_out": False,
+                               "blocked": False, "reason": ""},
+                              {"check_id": "style", "exit_code": 0,
+                               "stdout": "compiled", "stderr": "", "timed_out": False,
+                               "blocked": False, "reason": ""},
+                          ]},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["qa_status"], "passed")
+        attach.assert_called_once()
+        self.assertEqual(self.runtime.store.get_execution_job("remote-qa-result-job")["state"], "completed")
+
+    def test_remote_qa_agent_endpoint_requires_dedicated_scope(self):
+        token = "worker-without-agent-scope"
+        principal = Principal("ordinary-worker", ActorType.WORKER, frozenset({"tasks:read"}))
+        auth = TokenAuthenticator({hashlib.sha256(token.encode()).hexdigest(): principal})
+        env = {
+            "BCS_QA_REMOTE_AGENT_ENABLED": "true",
+            "BCS_QA_PROFILES_JSON": '{"python-unit":[{"check_id":"unit","name":"Unit","argv":["python"]}]}',
+            "BCS_QA_ALLOWED_EXECUTABLES": "python",
+            "BCS_QA_DOCKER_IMAGE": "bcs-qa-python:3.14",
+            "BCS_QA_ALLOWED_IMAGES": "bcs-qa-python:3.14",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            app = create_app(runtime=self.runtime, authenticator=auth)
+        with TestClient(app) as client:
+            response = client.get("/v1/qa-agent/jobs/next", headers={"Authorization": f"Bearer {token}"})
+            self.assertEqual(response.status_code, 403)
 
 
 if __name__ == "__main__":

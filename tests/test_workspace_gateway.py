@@ -61,6 +61,17 @@ class WorkspaceGatewayTests(unittest.TestCase):
             self.approvals.get("edit-1", now=NOW).status, ApprovalStatus.PENDING
         )
 
+    def test_edit_creates_nested_parent_directories_inside_workspace(self):
+        result = self.gateway().edit_file(
+            "edit-nested", "tests/test_main.py", "print('ok')", now=NOW
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(
+            (self.root / "tests" / "test_main.py").read_text(encoding="utf-8"),
+            "print('ok')",
+        )
+        self.assertTrue((self.root / "tests").is_dir())
+
     def test_human_approval_allows_exact_supervised_edit(self):
         gateway = self.gateway(OperatingMode.SUPERVISED)
         pending = gateway.edit_file("edit-2", "hello.txt", "changed", now=NOW)

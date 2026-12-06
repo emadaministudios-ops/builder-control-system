@@ -50,6 +50,7 @@ def build_docker_command(
     container_name: str,
     argv: Sequence[str],
     limits: SandboxLimits = SandboxLimits(),
+    read_only_workspace: bool = True,
 ) -> tuple[str, ...]:
     """Return a Docker CLI argv with conservative isolation defaults.
 
@@ -68,6 +69,8 @@ def build_docker_command(
         raise SandboxConfigError("Command arguments must be NUL-free strings.")
     if not argv[0]:
         raise SandboxConfigError("Command executable cannot be empty.")
+    if not isinstance(read_only_workspace, bool):
+        raise SandboxConfigError("Workspace mount mode must be a boolean.")
 
     try:
         root = Path(workspace_root).resolve(strict=True)
@@ -75,6 +78,10 @@ def build_docker_command(
         raise SandboxConfigError("Workspace root must exist and be accessible.") from exc
     if not root.is_dir():
         raise SandboxConfigError("Workspace root must be a directory.")
+
+    mount = f"type=bind,src={root},dst=/workspace"
+    if read_only_workspace:
+        mount += ",readonly"
 
     return (
         docker_executable, "run", "--rm",
@@ -88,7 +95,7 @@ def build_docker_command(
         "--cpus", limits.cpus,
         "--user", "10001:10001",
         "--tmpfs", f"/tmp:rw,noexec,nosuid,size={limits.tmpfs_size}",
-        "--mount", f"type=bind,src={root},dst=/workspace,rw",
+        "--mount", mount,
         "--workdir", "/workspace",
         "--env", "HOME=/tmp",
         "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",

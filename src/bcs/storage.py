@@ -47,7 +47,11 @@ class SQLiteOrchestrationStore:
         self._connection.execute("PRAGMA busy_timeout = 10000")
         if self.database != ":memory:":
             self._connection.execute("PRAGMA journal_mode = WAL")
-        self._initialize()
+        try:
+            self._initialize()
+        except Exception:
+            self._connection.close()
+            raise
 
     def _initialize(self) -> None:
         with self._lock:
@@ -241,6 +245,7 @@ class SQLiteOrchestrationStore:
                 "attempt": task.attempt,
                 "dependency_ids": list(task.dependency_ids),
                 "workspace_group_id": task.workspace_group_id,
+                "request_context": task.request_context,
             },
             "state": record.state.value,
             "assigned_worker_id": record.assigned_worker_id,
@@ -291,6 +296,7 @@ class SQLiteOrchestrationStore:
                 attempt=raw["attempt"],
                 dependency_ids=tuple(raw.get("dependency_ids", ())),
                 workspace_group_id=raw.get("workspace_group_id", ""),
+                request_context=raw.get("request_context", ""),
             )
             raw_result = data["result"]
             result = None if raw_result is None else WorkerResult(
@@ -928,7 +934,9 @@ class SQLiteOrchestrationStore:
                 stamp = datetime.fromisoformat(data[key])
                 if stamp.tzinfo is None:
                     raise ValueError("Naive job timestamp.")
-            if not isinstance(data["task_ids"], list) or not data["task_ids"]:
+            if not isinstance(data["task_ids"], list):
+                raise ValueError("Invalid task list.")
+            if data.get("job_type", "tasks") != "build_request" and not data["task_ids"]:
                 raise ValueError("Invalid task list.")
             return {
                 "job_id": data["job_id"], "requested_by": data["requested_by"],
@@ -948,7 +956,7 @@ class SQLiteOrchestrationStore:
                               metadata: dict | None = None) -> dict:
         ids = tuple(task_ids)
         metadata = {} if metadata is None else metadata
-        if job_type not in {"tasks", "integration_qa"} or not isinstance(metadata, dict):
+        if job_type not in {"tasks", "integration_qa", "build_request"} or not isinstance(metadata, dict):
             raise StorageError("Execution job type or metadata is invalid.")
         if len(self._json(metadata).encode("utf-8")) > 16_384:
             raise StorageError("Execution job metadata exceeds the storage limit.")
@@ -956,7 +964,8 @@ class SQLiteOrchestrationStore:
             raise StorageError("Execution job ID is invalid.")
         if not isinstance(requested_by, str) or not requested_by or len(requested_by) > 256:
             raise StorageError("Execution job owner is invalid.")
-        if not 1 <= len(ids) <= 100 or len(set(ids)) != len(ids) or any(
+        minimum_ids = 0 if job_type == "build_request" else 1
+        if not minimum_ids <= len(ids) <= 100 or len(set(ids)) != len(ids) or any(
             not isinstance(item, str) or not item or len(item) > 256 for item in ids
         ):
             raise StorageError("Execution job task IDs are invalid.")
@@ -992,22 +1001,42 @@ class SQLiteOrchestrationStore:
         return self.get_execution_job(job_id)
 
     def claim_next_execution_job(self, *, worker_id: str, now: datetime,
-                                 lease_seconds: int) -> dict | None:
+                                 lease_seconds: int, job_type: str | None = None,
+                                 exclude_job_types=()) -> dict | None:
         from datetime import timedelta
         if not isinstance(worker_id, str) or not worker_id or len(worker_id) > 256:
             raise StorageError("Execution worker identity is invalid.")
         if not isinstance(lease_seconds, int) or not 15 <= lease_seconds <= 86400:
             raise StorageError("Execution lease duration is invalid.")
+        allowed_types = {"tasks", "integration_qa", "build_request"}
+        if job_type is not None and job_type not in allowed_types:
+            raise StorageError("Execution job type filter is invalid.")
+        excluded = tuple(exclude_job_types)
+        if (len(set(excluded)) != len(excluded)
+            or any(item not in allowed_types for item in excluded)):
+            raise StorageError("Excluded execution job types are invalid.")
         timestamp = self._timestamp(now)
         expires = self._timestamp(now + timedelta(seconds=lease_seconds))
+        clauses = ["(state='queued' OR (state='running' AND lease_expires_at < ?))"]
+        parameters = [timestamp]
+        if job_type is not None:
+            clauses.append("json_extract(payload, '$.job_type') = ?")
+            parameters.append(job_type)
+        if excluded:
+            placeholders = ",".join("?" for _ in excluded)
+            clauses.append(
+                f"COALESCE(json_extract(payload, '$.job_type'), 'tasks') NOT IN ({placeholders})"
+            )
+            parameters.extend(excluded)
+        query = (
+            "SELECT payload, attempt FROM execution_jobs WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY created_at, job_id LIMIT 1"
+        )
         with self._lock:
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
-                row = self._connection.execute("""
-                    SELECT payload, attempt FROM execution_jobs
-                    WHERE state='queued' OR (state='running' AND lease_expires_at < ?)
-                    ORDER BY created_at, job_id LIMIT 1
-                """, (timestamp,)).fetchone()
+                row = self._connection.execute(query, tuple(parameters)).fetchone()
                 if row is None:
                     self._connection.commit()
                     return None
@@ -1027,6 +1056,44 @@ class SQLiteOrchestrationStore:
             except (sqlite3.Error, KeyError, TypeError, ValueError) as exc:
                 self._connection.rollback()
                 raise StorageError("Could not claim execution job.") from exc
+
+    def persist_execution_job_tasks(self, *, job_id: str, worker_id: str, attempt: int,
+                                    task_ids, now: datetime) -> bool:
+        """Persist a planned build's task IDs while its worker still owns the lease."""
+        ids = tuple(task_ids)
+        if not 1 <= len(ids) <= 100 or len(set(ids)) != len(ids) or any(
+            not isinstance(item, str) or not item or len(item) > 256 for item in ids
+        ):
+            raise StorageError("Execution job task IDs are invalid.")
+        timestamp = self._timestamp(now)
+        with self._lock:
+            try:
+                self._connection.execute("BEGIN IMMEDIATE")
+                row = self._connection.execute(
+                    "SELECT payload FROM execution_jobs WHERE job_id=? AND state='running' AND lease_owner=? AND attempt=?",
+                    (job_id, worker_id, attempt),
+                ).fetchone()
+                if row is None:
+                    self._connection.commit()
+                    return False
+                data = json.loads(row["payload"])
+                existing = tuple(data.get("task_ids", []))
+                if existing and existing != ids:
+                    raise StorageError("Execution job already has a different persisted task plan.")
+                data.update({"task_ids": list(ids), "updated_at": timestamp})
+                encoded = self._json(data)
+                self._connection.execute(
+                    "UPDATE execution_jobs SET updated_at=?, payload=? WHERE job_id=? AND state='running' AND lease_owner=? AND attempt=?",
+                    (timestamp, encoded, job_id, worker_id, attempt),
+                )
+                self._connection.commit()
+                return True
+            except StorageError:
+                self._connection.rollback()
+                raise
+            except (sqlite3.Error, ValueError, TypeError) as exc:
+                self._connection.rollback()
+                raise StorageError("Could not persist execution job task plan.") from exc
 
     def heartbeat_execution_job(self, *, job_id: str, worker_id: str, attempt: int,
                                 now: datetime, lease_seconds: int) -> bool:

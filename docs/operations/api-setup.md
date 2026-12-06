@@ -103,7 +103,7 @@ The current API setup is a development integration contract, not a complete clou
 
 ### Model provider and worker startup
 
-Configure at least one model endpoint before launching the API. For local Ollama's OpenAI-compatible endpoint, set `BCS_OLLAMA_MODEL` and optionally `BCS_OLLAMA_BASE_URL` (default `http://127.0.0.1:11434/v1`). For a cloud OpenAI-compatible endpoint, set `BCS_CLOUD_MODEL`, `BCS_CLOUD_BASE_URL`, and optionally `BCS_CLOUD_API_KEY_ENV` (default `OPENAI_API_KEY`); put the actual API key only in the named environment variable or secret manager. Set `BCS_DEFAULT_PROVIDER` to `ollama` or `cloud` when both are configured. No provider credentials are stored in source control.
+Configure at least one model endpoint before launching the API. For local Ollama's OpenAI-compatible endpoint, set `BCS_OLLAMA_MODEL` and optionally `BCS_OLLAMA_BASE_URL` (default `http://127.0.0.1:11434/v1`). A separate planning model can be registered with `BCS_OLLAMA_PLANNER_MODEL`; set `BCS_PLANNER_PROVIDER_ID=ollama-planner` to route BRAIN planning to it while specialist workers continue using the default provider. The planner provider unloads its model after each call when it differs from the worker model; when both use the same model it keeps the shared model loaded. `BCS_WORKER_MAX_TOKENS` bounds specialist responses and `BCS_MAX_CONCURRENCY` bounds parallel model calls (default 2). For a cloud OpenAI-compatible endpoint, set `BCS_CLOUD_MODEL`, `BCS_CLOUD_BASE_URL`, and optionally `BCS_CLOUD_API_KEY_ENV` (default `OPENAI_API_KEY`); put the actual API key only in the named environment variable or secret manager. Set `BCS_DEFAULT_PROVIDER` to the preferred worker provider when multiple providers are configured. No provider credentials are stored in source control.
 
 Set `BCS_GIT_REPOSITORY_ROOT` to the trusted source checkout and `BCS_GIT_WORKTREE_ROOT` to a persistent directory outside that checkout. The source checkout must already contain the local `development` branch. The manager provisions a separate worktree per task workspace group. The app factory registers nine specialist roles when both the manager and a provider are available. The default worker mode is bounded autonomous file editing; set `BCS_WORKER_MODE=supervised` to require approvals for writes. Model workers cannot execute shell commands, run tests, deploy, or approve releases. QA/test execution remains a separate sandboxed workflow.
 
@@ -114,15 +114,24 @@ The development API uses a durable SQLite-backed queue and a process-local runne
 
 The operator may configure named, immutable test profiles through `BCS_QA_PROFILES_JSON`. Clients submit only a profile ID to `POST /v1/integrations/{integration_id}/qa`; they cannot supply command arguments, Docker images, repository paths or resource limits. Every profile command's executable must appear in the comma-separated `BCS_QA_ALLOWED_EXECUTABLES` allowlist. Configure `BCS_QA_DOCKER_IMAGE` and include that exact image in `BCS_QA_ALLOWED_IMAGES`. `BCS_DOCKER_EXECUTABLE` defaults to `docker`; `BCS_QA_MODE` defaults to `BCS_WORKER_MODE` (or `autonomous`) and accepts `supervised` or `autonomous`.
 
+Build the dedicated QA image on the machine that will execute the sandbox:
+
+```bash
+docker build -f Dockerfile.qa -t bcs-qa-python:3.14 .
+```
+
+The image installs the runtime dependencies plus the QA-only `pytest==9.0.2` dependency from `requirements-qa.txt`. The runtime image and `requirements.txt` do not include pytest.
+
 Example operator configuration:
 
 ```bash
-BCS_QA_PROFILES_JSON='{"python-unit":[{"check_id":"unit","name":"Python unit tests","argv":["python","-m","unittest","discover","-s","tests"]}]}'
-BCS_QA_ALLOWED_EXECUTABLES='python,pytest'
-BCS_QA_DOCKER_IMAGE='bcs-qa:stable'
-BCS_QA_ALLOWED_IMAGES='bcs-qa:stable'
+BCS_QA_PROFILES_JSON='{"python-unit-tests":[{"check_id":"python-unit-tests","name":"Python test suite","argv":["python","-B","-m","pytest","-p","no:cacheprovider","-q"]}]}'
+BCS_QA_ALLOWED_EXECUTABLES='python'
+BCS_QA_DOCKER_IMAGE='bcs-qa-python:3.14'
+BCS_QA_ALLOWED_IMAGES='bcs-qa-python:3.14'
 BCS_QA_MODE='autonomous'
 ```
 
-The route requires a human principal with `qa:execute` and returns HTTP 202 after placing an integration-QA job in the same durable, lease-based queue used for task execution. The job stores its integration ID, exact commit SHA and server-owned profile ID; clients can poll `/v1/execution-jobs/{job_id}` for queued/running/completed/partial/failed state and inspect `/v1/integrations/{integration_id}/qa` for the persisted assessment. The background worker revalidates the integration checkout against its recorded commit before invoking the existing network-disabled Docker sandbox. Jobs survive browser disconnects and can be reclaimed after an expired lease; execution remains at-least-once, not exactly-once. A successful job requires actual executed checks and retained evidence; static-only assessments remain `not_assessed` and do not count as completed. A successful result is recorded as `passed` only when at least one command actually executed and every check passed; static-only assessments remain `not_assessed`. No profile is enabled by default, and no test command is inferred from untrusted project files.
+The host running the API must have a reachable Docker daemon and the configured image. A hosted control-plane container without a Docker daemon must leave executable QA unavailable; do not mark source review as executable test evidence. Use a dedicated isolated runner rather than executing untrusted project tests inside the API process.
 
+The route requires a human principal with `qa:execute` and returns HTTP 202 after placing an integration-QA job in the same durable, lease-based queue used for task execution. The Docker sandbox mounts project files read-only by default; only the controller-owned DOCX packaging step may request write access, and the mount mode is included in the human-approval fingerprint. The job stores its integration ID, exact commit SHA and server-owned profile ID; clients can poll `/v1/execution-jobs/{job_id}` for queued/running/completed/partial/failed state and inspect `/v1/integrations/{integration_id}/qa` for the persisted assessment. The background worker revalidates the integration checkout against its recorded commit before invoking the existing network-disabled Docker sandbox. Jobs survive browser disconnects and can be reclaimed after an expired lease; execution remains at-least-once, not exactly-once. A successful job requires actual executed checks and retained evidence; static-only assessments remain `not_assessed` and do not count as completed. A successful result is recorded as `passed` only when at least one command actually executed and every check passed; static-only assessments remain `not_assessed`. No profile is enabled by default, and no test command is inferred from untrusted project files.

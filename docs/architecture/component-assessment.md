@@ -1,79 +1,63 @@
-# Existing Component Assessment
+# BCS Current Component Assessment
 
-**Status:** Initial assessment based on the code shared in earlier conversations  
-**Branch:** `development`  
-**Important:** The source files for these components are not currently present in this repository. This is a design-level assessment, not a fresh code audit. Reassess the exact source before integration.
+**Last reviewed:** 2026-12-06
+**Active development branch:** `development`
+**Scope:** Current repository source and the connected Windows/Railway development environments.
 
-## Assessment summary
+This replaces the original design-only assessment. The source modules and tests described below are present in the repository; conclusions are based on current code inspection and observed runtime/test results.
 
-| Component | Intended responsibility | Current assessment | Integration decision |
-|---|---|---|---|
-| BRAIN multi-agent core (Python/FastAPI) | Planning, coordination, shared context | Useful prototype direction; persistence, concurrency, validation, limits, and test coverage need work | Adapt as the orchestrator only after source review and contract tests |
-| Approval Agent (Python/Ollama) | Decide whether actions need approval | Unsafe to adopt as-is: unrestricted auto mode, shell execution, and an LLM reviewer are not a security boundary | Replace its execution path with deterministic policy enforcement; retain human approval workflow ideas |
-| QAEngineer (Node.js) | Inspect project files and run checks | Useful initial QA worker for JavaScript projects; scanning and import detection are limited and need tests | Rework behind a scoped workspace/tool interface; expand language support incrementally |
-| ReviewerCritic (Python) | Independent quality review | Heuristic checks can flag patterns but cannot establish correctness or prove tests passed | Keep as a supplemental reviewer, not the sole release gate |
-| Deno delegated worker endpoint | Execute a delegated model task and return a structured report | Useful provider-facing worker prototype; currently has no file or command tools | Reuse its task/report boundary; add capabilities only through the policy gateway and sandbox |
+## Current implementation
 
-## Findings and required safeguards
+| Component | Current implementation | Assessment |
+|---|---|---|
+| BRAIN planning | Strict, schema-validated dependency plans; configurable provider/model; persisted task context; rejects copied schema-placeholder objectives and criteria | Implemented; live local planner smoke tests produced dependency plans |
+| Orchestration | Durable SQLite-backed task records, dependency-aware waves, bounded retries and worker dispatch | Implemented for a single local API instance |
+| Specialist team | Nine registered specialist roles using structured work proposals | End-to-end delivery verified with the architect role; builder response handling now ignores unused top-level metadata while retaining strict required fields and file-edit validation; live builder reliability still needs another end-to-end proof |
+| Approval and policy | Deterministic actor scopes, human approval decisions, path/capability validation | Implemented; models cannot grant themselves permissions |
+| Workspace isolation | Controller-owned Git worktrees, workspace-group reuse, protected integration branches | Implemented locally; not configured on the current Railway service |
+| Source review and repair | Controller-owned review cycles, one bounded schema-correction retry per pass, and bounded repair tasks | Two independent source-review cycles passed on the integrated calculator build; source review remains separate from executable tests |
+| Executable QA | Allowlisted controller-owned Docker profiles, network-disabled container, read-only source mount, captured evidence | End-to-end integrated build passed controller-owned Docker QA against the exact integration commit |
+| Evidence and history | Persisted QA assessments, execution evidence, integration history and job outcomes | Implemented in the local SQLite adapter |
+| Execution-job recovery | Expiring job leases, heartbeat ownership, persisted planned task IDs, inspected workspace recovery | Planned IDs survive restart; interrupted tasks auto-retry only when the workspace is missing or clean and has no commits ahead of the base branch. Dirty, orphaned, committed, or uncertain workspaces are preserved for inspection |
+| Dashboard | Task/job status, approvals, integration history, downloadable artifacts and previous-task library | Implemented; JavaScript syntax check passes |
+| Provider routing | Preferred cloud provider, ordered fallback, local Ollama provider, separate planner provider | Implemented; local failover verified; Groq currently responds HTTP 403 |
+| Cloud service | Railway development API is deployed and its public health endpoint returns HTTP 200 | Control API is online, but not a complete remote build runner |
 
-### 1. BRAIN
-- Define and validate a strict task plan schema rather than relying on loosely parsed model output.
-- Replace shared JSON-file persistence with transactional storage before concurrent or multi-user operation.
-- Add request authentication, bounded session history, timeouts, retries, rate limits, and resource budgets.
-- Add automated tests for planning, delegation, failure handling, and session isolation.
-- Keep orchestration separate from tool execution and approval enforcement.
+## Verified results
 
-### 2. Approval Agent
-- Do not allow a model-generated risk score to authorize a dangerous action.
-- Do not use unrestricted shell execution or `shell=True`.
-- Enforce allowed commands, arguments, paths, network access, and time/resource limits in deterministic code.
-- Require explicit human approval for destructive, external, credential-sensitive, deployment, and other high-impact actions.
-- Treat autonomous mode as permission-bounded operation, never unrestricted execution.
+- Current clean full repository test run: **319 tests passed, 1 skipped** (latest clean host run).
+- Focused provider/runtime regression suite: **42 tests passed**.
+- Python source compilation, dashboard JavaScript syntax, and `git diff --check` passed.
+- Docker QA executed the updated repository test suite in an isolated container with network disabled and a read-only source mount: **319 tests passed**.
+- Local Ollama provider returned a valid response; the provider registry correctly fell back from Groq to Ollama.
+- The lightweight Qwen 3.5 0.8B model produced a valid dependency plan. The launcher uses Qwen 3.5 0.8B for planning and Qwen 3.5 4B for specialist work; specialist concurrency is limited to one on the 8 GB development machine. The validation run used 0.8B for the remaining QA review to avoid 4B latency.
+- Local BCS end-to-end calculator build completed through source review, isolated Git integration and Docker QA. Integration commit: `af10c44aef8c17f61b84fcef241f0e97c6d104fd`; Docker QA run: `qa_f659c1f491a248ddba85398c9691ea7f`; executed Python unit-test profile exited `0`.
+- Delivered a verified copy to `E:\\Documents\\BCS-Generated-Projects\\Calculator-Project` and a ZIP at `E:\\Documents\\BCS-Generated-Projects\\Calculator-Project.zip`; copied project tests and ZIP integrity both passed.
+- Railway `bcs-api` deployment is online with one running replica and no active Railway notifications.
 
-### 3. QAEngineer
-- Resolve paths against a designated workspace root and reject traversal outside it.
-- Use an explicit allowlist of scripts and package-manager commands.
-- Capture exit codes, stdout/stderr, timeouts, and test artifacts as evidence.
-- Make scanning errors visible rather than silently skipping important paths.
-- Test import resolution and package-manager detection against real project fixtures.
-- Start with JavaScript/TypeScript support; add other ecosystems through separate adapters.
+## Known gaps and release blockers
 
-### 4. ReviewerCritic
-- Separate objective checks from subjective recommendations.
-- Require links to files, line ranges, test output, or other evidence for findings.
-- Do not equate keyword absence with correctness or keyword presence with a confirmed defect.
-- Make approval depend on explicit acceptance criteria and required QA evidence.
-- Keep the reviewer independent from the worker whose changes it evaluates.
+1. **Groq access:** the configured Groq key receives HTTP 403 for both configured production models. Local Ollama fallback works, but cloud inference is not currently verified.
+2. **Local resource limits:** the development PC has approximately 8 GB RAM and can be memory-constrained when another local model application is using Qwen 3.5 4B. The launcher therefore sets specialist concurrency to one. Do not stop unrelated user processes or change Windows paging settings automatically.
+3. **Railway build execution:** the Railway service is healthy as an API, but its current configuration does not include the trusted Git repository/worktree paths or controller-owned Docker QA configuration. Its health response reports executable QA as not configured. It is not yet a remote autonomous build-and-delivery host.
+4. **Production persistence:** the current cloud service is a single-replica development deployment using the SQLite-oriented architecture. Production multi-replica operation requires shared transactional persistence/queueing, recovery semantics, backups, TLS, token rotation, rate limiting and monitoring.
+5. **Release automation:** integration promotion is deliberately human-gated. BCS does not push to GitHub or deploy to Railway automatically.
 
-### 5. Deno worker endpoint
-- Preserve the structured task status contract: completed, blocked, or error.
-- Validate input sizes and schema; authenticate callers and protect secrets.
-- Add correlation IDs, timeouts, bounded output, and auditable run metadata.
-- Do not grant file, shell, or network tools directly to the model.
-- Route any future tool request through the policy gateway and an isolated workspace.
+## Security and integration decisions
 
-## Shared integration contract needed next
+- Keep model-generated text untrusted. Workers submit structured proposals through the workspace gateway; they do not receive arbitrary shell access.
+- Keep repository roots, worktree paths, Docker images, commands and resource limits operator-controlled.
+- Require executed checks and retained evidence before reporting executable QA as passed.
+- Keep local databases, worktrees, bearer tokens, encrypted key files and runtime logs out of Git.
+- Keep `main` protected. Local integration targets `development`; cloud releases require an explicit deployment decision.
+- Do not import legacy Approval Agent shell execution or model-generated risk scores as an authorization boundary.
 
-Before connecting these components, define versioned schemas for:
+## Next completion sequence
 
-1. **Task:** task ID, project ID, objective, context references, constraints, acceptance criteria, assigned worker, and deadline/budget.
-2. **Worker result:** status, summary, artifacts, changed files, evidence, blockers, errors, and handoff notes.
-3. **Tool request:** tool name, validated arguments, workspace scope, requesting worker, and risk classification.
-4. **Approval decision:** pending/approved/rejected, approver, decision time, scope, and reason.
-5. **QA report:** checks executed, exact commands, exit codes, output/artifact references, issues, and final status.
-
-All contracts must be validated at runtime. A worker's self-reported status is not proof that an action occurred; the system should verify artifacts and execution evidence independently.
-
-## Integration order
-
-1. Define and test the shared contracts.
-2. Build the deterministic policy and approval gateway.
-3. Build the isolated workspace/tool adapter.
-4. Adapt BRAIN to submit and track contract-compliant tasks.
-5. Adapt the Deno worker to the same task/result contract.
-6. Integrate QA, repair, and independent review with evidence-based handoffs.
-7. Add persistence, dashboard, observability, and deployment.
-
-## Current conclusion
-
-None of these components should be copied into production unchanged. The strongest approach is to reuse their useful ideas and selected code after source-level review, while building shared contracts, deterministic permissions, and isolated execution as the foundation.
+1. **Completed 2026-12-06:** confirmed the launcher loads the configured providers and single-concurrency setting, restarted the local API, and verified health `ok` plus dashboard HTTP 200. The API health field still reports `configuration_present_runner_unverified` because runner verification is not persisted across runtime processes; the isolated build itself has a recorded Docker QA pass.
+2. **Implemented 2026-12-06:** on restart, inspect the controller-owned Git worktree before retrying an interrupted specialist task. Requeue only when the workspace is absent or clean with no commits ahead of `development`; increment the bounded task attempt. Preserve dirty, committed, orphaned, unknown, or exhausted work for manual inspection. No workspace is reset or discarded.
+3. Improve builder-specialist structured-response reliability; the architect produced all deliverables, but a separate builder subtask failed schema validation and was excluded from the successful integration.
+4. Keep running the clean host and Docker test suites after changes; latest result is 319 passed, 1 skipped on host and 319 passed in Docker.
+5. Resolve the Groq 403 through a valid provider credential or provider-side account access; keep Ollama as the fallback.
+6. Decide whether the Railway development service should become a full remote runner. That requires persistent Git/worktree storage and an approved executable QA runner, followed by an explicitly authorized deployment.
+7. Only after the above checks pass, prepare a release commit and verify the target branch; do not deploy without explicit release authorization.
