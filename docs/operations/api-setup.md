@@ -125,6 +125,3 @@ BCS_QA_MODE='autonomous'
 ```
 
 The route requires a human principal with `qa:execute` and returns HTTP 202 after placing an integration-QA job in the same durable, lease-based queue used for task execution. The job stores its integration ID, exact commit SHA and server-owned profile ID; clients can poll `/v1/execution-jobs/{job_id}` for queued/running/completed/partial/failed state and inspect `/v1/integrations/{integration_id}/qa` for the persisted assessment. The background worker revalidates the integration checkout against its recorded commit before invoking the existing network-disabled Docker sandbox. Jobs survive browser disconnects and can be reclaimed after an expired lease; execution remains at-least-once, not exactly-once. A successful job requires actual executed checks and retained evidence; static-only assessments remain `not_assessed` and do not count as completed. A successful result is recorded as `passed` only when at least one command actually executed and every check passed; static-only assessments remain `not_assessed`. No profile is enabled by default, and no test command is inferred from untrusted project files.
-
-
-[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]
