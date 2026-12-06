@@ -1,0 +1,58 @@
+name: Policy tests
+
+on:
+  push:
+    branches:
+      - development
+    paths:
+      - "src/bcs/**"
+      - "dashboard/**"
+      - "tests/**"
+      - "Dockerfile.qa"
+      - "requirements-qa.txt"
+      - "requirements.txt"
+      - ".github/workflows/policy-tests.yml"
+  pull_request:
+    branches:
+      - main
+      - development
+    paths:
+      - "src/bcs/**"
+      - "dashboard/**"
+      - "tests/**"
+      - "Dockerfile.qa"
+      - "requirements-qa.txt"
+      - "requirements.txt"
+      - ".github/workflows/policy-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install project dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run policy unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Validate dashboard JavaScript
+        run: node --check dashboard/app.js
+      - name: Build isolated QA image
+        run: docker build -f Dockerfile.qa -t bcs-qa-python:ci .
+      - name: Run full test suite in isolated QA container
+        run: |
+          docker run --rm \
+            --network none \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --mount type=bind,source="$PWD",target=/workspace,readonly \
+            --workdir /workspace \
+            bcs-qa-python:ci \
+            python -B -m pytest -p no:cacheprovider -q
