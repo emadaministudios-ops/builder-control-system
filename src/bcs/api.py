@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from enum import Enum
@@ -353,8 +353,16 @@ def create_app(
                         raise ValueError("Queued build is missing its objective.")
                     if not isinstance(criteria, list) or any(not isinstance(item, str) for item in criteria):
                         raise ValueError("Queued build acceptance criteria are invalid.")
-                    plan, records = active_runtime.plan_and_create_tasks(objective, criteria)
-                    task_ids = [record.task.task_id for record in records]
+                    if not task_ids:
+                        plan, records = active_runtime.plan_and_create_tasks(objective, criteria)
+                        task_ids = [record.task.task_id for record in records]
+                        persisted = active_job_service.store.persist_execution_job_tasks(
+                            job_id=job["job_id"], worker_id=active_job_service.worker_id,
+                            attempt=job["attempt"], task_ids=task_ids,
+                            now=datetime.now(timezone.utc),
+                        )
+                        if not persisted:
+                            raise RuntimeError("Build plan could not be persisted because its execution lease was lost.")
                 if not task_ids:
                     raise RuntimeError("Build planning produced no executable specialist tasks.")
                 if qa_supervisor is None:
@@ -651,8 +659,16 @@ def create_app(
                 criteria = metadata.get("acceptance_criteria", [])
                 if not isinstance(objective, str) or not objective.strip():
                     raise ValueError("Queued build is missing its objective.")
-                plan, records = active_runtime.plan_and_create_tasks(objective, criteria)
-                task_ids = [record.task.task_id for record in records]
+                if not task_ids:
+                    plan, records = active_runtime.plan_and_create_tasks(objective, criteria)
+                    task_ids = [record.task.task_id for record in records]
+                    persisted = active_job_service.store.persist_execution_job_tasks(
+                        job_id=job["job_id"], worker_id=active_job_service.worker_id,
+                        attempt=job["attempt"], task_ids=task_ids,
+                        now=datetime.now(timezone.utc),
+                    )
+                    if not persisted:
+                        raise RuntimeError("Build plan could not be persisted because its execution lease was lost.")
             elif job.get("job_type") != "tasks":
                 raise RuntimeError("This workflow requires a configured persistent Git workspace.")
             if not task_ids:
