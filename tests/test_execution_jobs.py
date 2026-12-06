@@ -157,5 +157,33 @@ class ExecutionJobWorkflowTests(unittest.TestCase):
                 store.close()
 
 
+    def test_worker_can_leave_selected_job_types_for_remote_agents(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "jobs.sqlite3")
+            now = datetime.now(timezone.utc)
+            store.enqueue_execution_job(job_id="remote-qa", task_ids=("integration-a",), requested_by="owner", now=now, job_type="integration_qa")
+            store.enqueue_execution_job(job_id="normal-task", task_ids=("task-a",), requested_by="owner", now=now)
+            service = ExecutionJobService(
+                store,
+                scheduler=type("Scheduler", (), {"dispatch_plan": lambda self, ids: None})(),
+                execution_handler=lambda job: [{"task_id": job["task_ids"][0], "state": "completed", "qa": {"status": "passed"}}],
+                worker_id="normal-worker", excluded_job_types=("integration_qa",),
+            )
+            try:
+                self.assertEqual(service.run_once(), "normal-task")
+                self.assertEqual(store.get_execution_job("remote-qa")["state"], "queued")
+                self.assertEqual(store.get_execution_job("normal-task")["state"], "completed")
+            finally:
+                store.close()
+
+    def test_worker_rejects_unknown_or_duplicate_excluded_job_types(self):
+        store = SQLiteOrchestrationStore(":memory:")
+        scheduler = type("Scheduler", (), {"dispatch_plan": lambda self, ids: None})()
+        for values in (("unknown",), ("tasks", "tasks")):
+            with self.assertRaises(ValueError):
+                ExecutionJobService(store, scheduler, excluded_job_types=values)
+        store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

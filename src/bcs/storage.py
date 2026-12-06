@@ -1001,22 +1001,42 @@ class SQLiteOrchestrationStore:
         return self.get_execution_job(job_id)
 
     def claim_next_execution_job(self, *, worker_id: str, now: datetime,
-                                 lease_seconds: int) -> dict | None:
+                                 lease_seconds: int, job_type: str | None = None,
+                                 exclude_job_types=()) -> dict | None:
         from datetime import timedelta
         if not isinstance(worker_id, str) or not worker_id or len(worker_id) > 256:
             raise StorageError("Execution worker identity is invalid.")
         if not isinstance(lease_seconds, int) or not 15 <= lease_seconds <= 86400:
             raise StorageError("Execution lease duration is invalid.")
+        allowed_types = {"tasks", "integration_qa", "build_request"}
+        if job_type is not None and job_type not in allowed_types:
+            raise StorageError("Execution job type filter is invalid.")
+        excluded = tuple(exclude_job_types)
+        if (len(set(excluded)) != len(excluded)
+            or any(item not in allowed_types for item in excluded)):
+            raise StorageError("Excluded execution job types are invalid.")
         timestamp = self._timestamp(now)
         expires = self._timestamp(now + timedelta(seconds=lease_seconds))
+        clauses = ["(state='queued' OR (state='running' AND lease_expires_at < ?))"]
+        parameters = [timestamp]
+        if job_type is not None:
+            clauses.append("json_extract(payload, '$.job_type') = ?")
+            parameters.append(job_type)
+        if excluded:
+            placeholders = ",".join("?" for _ in excluded)
+            clauses.append(
+                f"COALESCE(json_extract(payload, '$.job_type'), 'tasks') NOT IN ({placeholders})"
+            )
+            parameters.extend(excluded)
+        query = (
+            "SELECT payload, attempt FROM execution_jobs WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY created_at, job_id LIMIT 1"
+        )
         with self._lock:
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
-                row = self._connection.execute("""
-                    SELECT payload, attempt FROM execution_jobs
-                    WHERE state='queued' OR (state='running' AND lease_expires_at < ?)
-                    ORDER BY created_at, job_id LIMIT 1
-                """, (timestamp,)).fetchone()
+                row = self._connection.execute(query, tuple(parameters)).fetchone()
                 if row is None:
                     self._connection.commit()
                     return None

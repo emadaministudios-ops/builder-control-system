@@ -722,5 +722,103 @@ class BCSAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
 
 
+    def test_remote_qa_agent_claims_only_queued_integration_qa_and_renews_lease(self):
+        agent_token = "remote-qa-agent-test-secret"
+        agent = Principal("qa-agent-test", ActorType.WORKER, frozenset({"qa:agent", "integrations:read"}))
+        auth = TokenAuthenticator({hashlib.sha256(agent_token.encode()).hexdigest(): agent})
+        env = {
+            "BCS_QA_REMOTE_AGENT_ENABLED": "true",
+            "BCS_QA_PROFILES_JSON": '{"python-unit":[{"check_id":"unit","name":"Unit tests","argv":["python","-m","pytest"]}]}',
+            "BCS_QA_ALLOWED_EXECUTABLES": "python",
+            "BCS_QA_DOCKER_IMAGE": "bcs-qa-python:3.14",
+            "BCS_QA_ALLOWED_IMAGES": "bcs-qa-python:3.14",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            app = create_app(runtime=self.runtime, authenticator=auth)
+        now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+        self.runtime.store.enqueue_execution_job(
+            job_id="remote-qa-api-job", task_ids=("integration-api",), requested_by="owner",
+            now=now, job_type="integration_qa",
+            metadata={"integration_id": "integration-api", "profile_id": "python-unit", "commit_sha": "b" * 40},
+        )
+        integration = {"integration_id": "integration-api", "status": "awaiting_qa", "commit_sha": "b" * 40}
+        with patch.object(self.runtime, "integration_history", return_value=[integration]):
+            with TestClient(app) as client:
+                headers = {"Authorization": f"Bearer {agent_token}"}
+                response = client.get("/v1/qa-agent/jobs/next", headers=headers)
+                self.assertEqual(response.status_code, 200)
+                job = response.json()["job"]
+                self.assertEqual(job["job_id"], "remote-qa-api-job")
+                self.assertEqual(job["checks"][0]["argv"], ["python", "-m", "pytest"])
+                heartbeat = client.post(
+                    "/v1/qa-agent/jobs/remote-qa-api-job/heartbeat",
+                    headers=headers, json={"attempt": job["attempt"]},
+                )
+                self.assertEqual(heartbeat.status_code, 200)
+                self.assertTrue(heartbeat.json()["renewed"])
+                self.assertEqual(client.get("/health").json()["executable_qa"], "remote_runner_ready")
+
+    def test_remote_qa_agent_result_is_rebuilt_from_trusted_profile_and_persisted(self):
+        agent_token = "remote-qa-result-test-secret"
+        agent = Principal("qa-agent-result", ActorType.WORKER, frozenset({"qa:agent", "integrations:read"}))
+        auth = TokenAuthenticator({hashlib.sha256(agent_token.encode()).hexdigest(): agent})
+        env = {
+            "BCS_QA_REMOTE_AGENT_ENABLED": "true",
+            "BCS_QA_PROFILES_JSON": '{"python-unit":[{"check_id":"unit","name":"Unit tests","argv":["python","-m","pytest"]}]}',
+            "BCS_QA_ALLOWED_EXECUTABLES": "python",
+            "BCS_QA_DOCKER_IMAGE": "bcs-qa-python:3.14",
+            "BCS_QA_ALLOWED_IMAGES": "bcs-qa-python:3.14",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            app = create_app(runtime=self.runtime, authenticator=auth)
+        now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+        self.runtime.store.enqueue_execution_job(
+            job_id="remote-qa-result-job", task_ids=("integration-result",), requested_by="owner",
+            now=now, job_type="integration_qa",
+            metadata={"integration_id": "integration-result", "profile_id": "python-unit", "commit_sha": "c" * 40},
+        )
+        integration = {"integration_id": "integration-result", "status": "awaiting_qa",
+                       "commit_sha": "c" * 40, "included_groups": ["group-a"]}
+        task = SimpleNamespace(task=SimpleNamespace(workspace_group_id="group-a", task_id="task-a"))
+        snapshot = SimpleNamespace(tasks=[task])
+        with patch.object(self.runtime, "integration_history", return_value=[integration]), \
+             patch.object(self.runtime.orchestrator, "snapshot", return_value=snapshot), \
+             patch.object(self.runtime, "_attach_qa_report_to_integration") as attach:
+            with TestClient(app) as client:
+                headers = {"Authorization": f"Bearer {agent_token}"}
+                claimed = client.get("/v1/qa-agent/jobs/next", headers=headers).json()["job"]
+                started = now.isoformat()
+                finished = (__import__("datetime").datetime.now(__import__("datetime").timezone.utc)).isoformat()
+                response = client.post(
+                    "/v1/qa-agent/jobs/remote-qa-result-job/result", headers=headers,
+                    json={"attempt": claimed["attempt"], "commit_sha": "c" * 40,
+                          "started_at": started, "finished_at": finished,
+                          "checks": [{"check_id": "unit", "exit_code": 0,
+                                      "stdout": "1 passed", "stderr": "", "timed_out": False,
+                                      "blocked": False, "reason": ""}]},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["qa_status"], "passed")
+        attach.assert_called_once()
+        self.assertEqual(self.runtime.store.get_execution_job("remote-qa-result-job")["state"], "completed")
+
+    def test_remote_qa_agent_endpoint_requires_dedicated_scope(self):
+        token = "worker-without-agent-scope"
+        principal = Principal("ordinary-worker", ActorType.WORKER, frozenset({"integrations:read"}))
+        auth = TokenAuthenticator({hashlib.sha256(token.encode()).hexdigest(): principal})
+        env = {
+            "BCS_QA_REMOTE_AGENT_ENABLED": "true",
+            "BCS_QA_PROFILES_JSON": '{"python-unit":[{"check_id":"unit","name":"Unit","argv":["python"]}]}',
+            "BCS_QA_ALLOWED_EXECUTABLES": "python",
+            "BCS_QA_DOCKER_IMAGE": "bcs-qa-python:3.14",
+            "BCS_QA_ALLOWED_IMAGES": "bcs-qa-python:3.14",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            app = create_app(runtime=self.runtime, authenticator=auth)
+        with TestClient(app) as client:
+            response = client.get("/v1/qa-agent/jobs/next", headers={"Authorization": f"Bearer {token}"})
+            self.assertEqual(response.status_code, 403)
+
+
 if __name__ == "__main__":
     unittest.main()

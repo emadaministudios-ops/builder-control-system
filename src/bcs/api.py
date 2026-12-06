@@ -33,6 +33,7 @@ from .execution_jobs import ExecutionJobService
 from .providers import ProviderError
 from .policy import OperatingMode
 from .orchestrator import WorkerResult, WorkerResultStatus
+from .qa import QAReportBuilder
 
 
 _SENSITIVE_ARCHIVE_NAMES = frozenset({
@@ -125,6 +126,31 @@ class ChatInput(BaseModel):
 class IntegrationQAInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     profile_id: str = Field(min_length=1, max_length=80)
+
+
+class RemoteQAResultCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    check_id: str = Field(min_length=1, max_length=80)
+    exit_code: int | None = Field(default=None, ge=-255, le=255)
+    stdout: str = Field(default="", max_length=65536)
+    stderr: str = Field(default="", max_length=65536)
+    timed_out: bool = False
+    blocked: bool = False
+    reason: str = Field(default="", max_length=1000)
+
+
+class RemoteQAHeartbeatInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    attempt: int = Field(ge=1, le=1000000)
+
+
+class RemoteQAResultInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    attempt: int = Field(ge=1, le=1000000)
+    commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    started_at: datetime
+    finished_at: datetime
+    checks: list[RemoteQAResultCheck] = Field(min_length=1, max_length=50)
 
 
 class IntegrationCreateInput(BaseModel):
@@ -696,9 +722,11 @@ def create_app(
                 "qa": {"status": "not_configured", "reason": "Persistent integration and QA are not configured."},
             } for item in result.outcomes]
         execution_handler = execute_unintegrated_build
+    remote_qa_enabled = os.environ.get("BCS_QA_REMOTE_AGENT_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
     active_job_service = execution_job_service or ExecutionJobService(
         active_runtime.store, active_runtime.scheduler,
         execution_handler=execution_handler,
+        excluded_job_types=("integration_qa",) if remote_qa_enabled else (),
     )
 
     @asynccontextmanager
@@ -736,6 +764,8 @@ def create_app(
         "BCS_QA_MODE", os.environ.get("BCS_WORKER_MODE", "autonomous")
     ).strip().lower()
     app.state.bcs_docker_executable = os.environ.get("BCS_DOCKER_EXECUTABLE", "docker")
+    app.state.bcs_remote_qa_enabled = remote_qa_enabled
+    app.state.bcs_remote_qa_last_seen = None
 
     def require_principal(request: Request) -> Principal:
         try:
@@ -774,8 +804,10 @@ def create_app(
                 "ready" if execution_handler is not None and registered_workers else "disabled"
             ),
             "executable_qa": (
-                "configuration_present_runner_unverified"
-                if os.environ.get("BCS_QA_DOCKER_IMAGE", "").strip()
+                "remote_runner_ready" if remote_qa_enabled and app.state.bcs_remote_qa_last_seen
+                and (datetime.now(timezone.utc) - app.state.bcs_remote_qa_last_seen).total_seconds() <= 120
+                else "remote_runner_waiting_for_agent" if remote_qa_enabled
+                else "configuration_present_runner_unverified" if os.environ.get("BCS_QA_DOCKER_IMAGE", "").strip()
                 else "not_configured"
             ),
         }
@@ -1253,6 +1285,137 @@ def create_app(
             "status_url": f"/v1/execution-jobs/{job['job_id']}",
             "qa_history_url": f"/v1/integrations/{integration_id}/qa",
         }
+
+    @app.get("/v1/qa-agent/jobs/next")
+    def claim_remote_qa_job(principal: Principal = Depends(require_principal)):
+        require_scope(principal, "qa:agent")
+        if principal.actor_type.value != "worker" or not app.state.bcs_remote_qa_enabled:
+            raise HTTPException(status_code=403, detail="Remote QA agent access is not enabled for this principal.")
+        job = active_runtime.store.claim_next_execution_job(
+            worker_id=principal.actor_id, now=datetime.now(timezone.utc),
+            lease_seconds=900, job_type="integration_qa",
+        )
+        app.state.bcs_remote_qa_last_seen = datetime.now(timezone.utc)
+        if job is None:
+            return {"job": None}
+        metadata = job.get("metadata", {})
+        profile = app.state.bcs_qa_profiles.get(metadata.get("profile_id"))
+        if (not profile or metadata.get("integration_id") not in {
+            item["integration_id"] for item in active_runtime.integration_history()
+        }):
+            active_runtime.store.fail_execution_job(
+                job_id=job["job_id"], worker_id=principal.actor_id,
+                attempt=job["attempt"], error="Remote QA job metadata is no longer valid.",
+                now=datetime.now(timezone.utc),
+            )
+            return {"job": None}
+        return {"job": {
+            "job_id": job["job_id"], "attempt": job["attempt"],
+            "integration_id": metadata["integration_id"],
+            "commit_sha": metadata["commit_sha"], "profile_id": metadata["profile_id"],
+            "checks": [{"check_id": item["check_id"], "name": item["name"], "argv": list(item["argv"])} for item in profile],
+            "download_url": f"/v1/integrations/{metadata['integration_id']}/download",
+        }}
+
+    @app.post("/v1/qa-agent/jobs/{job_id}/heartbeat")
+    def heartbeat_remote_qa_job(job_id: str, payload: RemoteQAHeartbeatInput,
+                                principal: Principal = Depends(require_principal)):
+        require_scope(principal, "qa:agent")
+        if principal.actor_type.value != "worker" or not app.state.bcs_remote_qa_enabled:
+            raise HTTPException(status_code=403, detail="Remote QA agent access is not enabled for this principal.")
+        attempt = payload.attempt
+        renewed = active_runtime.store.heartbeat_execution_job(
+            job_id=job_id, worker_id=principal.actor_id, attempt=attempt,
+            now=datetime.now(timezone.utc), lease_seconds=900,
+        )
+        if not renewed:
+            raise HTTPException(status_code=409, detail="Remote QA job lease is no longer owned by this agent.")
+        app.state.bcs_remote_qa_last_seen = datetime.now(timezone.utc)
+        return {"renewed": True}
+
+    @app.post("/v1/qa-agent/jobs/{job_id}/result")
+    def submit_remote_qa_result(job_id: str, payload: RemoteQAResultInput,
+                                principal: Principal = Depends(require_principal)):
+        require_scope(principal, "qa:agent")
+        if principal.actor_type.value != "worker" or not app.state.bcs_remote_qa_enabled:
+            raise HTTPException(status_code=403, detail="Remote QA agent access is not enabled for this principal.")
+        job = active_runtime.store.get_execution_job(job_id)
+        if (job is None or job.get("state") != "running"
+            or job.get("lease_owner") != principal.actor_id
+            or job.get("attempt") != payload.attempt
+            or job.get("job_type") != "integration_qa"):
+            raise HTTPException(status_code=409, detail="Remote QA job lease is stale or not owned by this agent.")
+        metadata = job.get("metadata", {})
+        if metadata.get("commit_sha") != payload.commit_sha:
+            raise HTTPException(status_code=409, detail="Remote QA result commit does not match the queued integration.")
+        profile = app.state.bcs_qa_profiles.get(metadata.get("profile_id"))
+        if profile is None or len(payload.checks) != len(profile):
+            raise HTTPException(status_code=422, detail="Remote QA result does not match the trusted profile.")
+        submitted_ids = [item.check_id for item in payload.checks]
+        expected_ids = [item["check_id"] for item in profile]
+        if submitted_ids != expected_ids:
+            raise HTTPException(status_code=422, detail="Remote QA check identities or order do not match the trusted profile.")
+        if sum(len(item.stdout.encode("utf-8")) + len(item.stderr.encode("utf-8")) for item in payload.checks) > 512000:
+            raise HTTPException(status_code=413, detail="Remote QA output exceeds the aggregate size limit.")
+        if any((item.blocked and (item.timed_out or item.exit_code is not None))
+               or (not item.blocked and not item.timed_out and item.exit_code is None)
+               for item in payload.checks):
+            raise HTTPException(status_code=422, detail="Remote QA execution status is inconsistent.")
+        integration_id = metadata.get("integration_id")
+        integration = next((item for item in active_runtime.integration_history()
+                            if item["integration_id"] == integration_id), None)
+        if (integration is None or integration["status"] != "awaiting_qa"
+            or integration["commit_sha"] != payload.commit_sha):
+            raise HTTPException(status_code=409, detail="Integration is no longer eligible for this QA result.")
+        groups = set(integration["included_groups"])
+        matching_tasks = [item for item in active_runtime.orchestrator.snapshot().tasks
+                          if item.task.workspace_group_id in groups]
+        if not matching_tasks:
+            raise HTTPException(status_code=409, detail="No integration task is available for the QA report.")
+        if payload.started_at.tzinfo is None or payload.finished_at.tzinfo is None or payload.finished_at < payload.started_at:
+            raise HTTPException(status_code=422, detail="Remote QA timestamps must be ordered and timezone-aware.")
+        from .sandbox_executor import ExecutionResult as _ExecutionResult
+        builder = QAReportBuilder(
+            task_id=matching_tasks[0].task.task_id,
+            qa_run_id="remote-" + uuid4().hex,
+            evidence_store=active_runtime.evidence_store,
+            started_at=payload.started_at,
+        )
+        for trusted, observed in zip(profile, payload.checks):
+            status_name = "blocked" if observed.blocked else "timeout" if observed.timed_out else "completed" if observed.exit_code == 0 else "failed"
+            builder.add_execution(
+                check_id=trusted["check_id"], name=trusted["name"],
+                command=tuple(trusted["argv"]),
+                result=_ExecutionResult(
+                    status_name, observed.reason[:1000], exit_code=observed.exit_code,
+                    stdout=observed.stdout, stderr=observed.stderr, timed_out=observed.timed_out,
+                ),
+            )
+        report = builder.build(finished_at=payload.finished_at)
+        try:
+            active_runtime._attach_qa_report_to_integration(integration_id, report)
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail="Validated QA report could not be attached to this integration.") from exc
+        outcome = {"task_id": integration_id, "state": "completed" if report.status.value == "passed" else "partial",
+                   "worker_id": principal.actor_id, "reason": "", "result": None,
+                   "qa": {"status": report.status.value, "commit_sha": payload.commit_sha,
+                          "qa_run_id": report.qa_run_id,
+                          "executed_checks": sum(1 for item in report.checks if item.executed),
+                          "evidence_refs": [item.evidence_ref for item in report.checks if item.evidence_ref],
+                          "checks": [{"check_id": item.check_id, "status": item.status.value,
+                                      "executed": item.executed, "exit_code": item.exit_code,
+                                      "evidence_ref": item.evidence_ref, "details": item.details}
+                                     for item in report.checks]}}
+        completed = active_runtime.store.complete_execution_job(
+            job_id=job_id, worker_id=principal.actor_id, attempt=payload.attempt,
+            state="completed" if report.status.value == "passed" else "partial",
+            outcomes=[outcome], now=datetime.now(timezone.utc),
+        )
+        if not completed:
+            raise HTTPException(status_code=409, detail="Remote QA lease expired before result persistence.")
+        app.state.bcs_remote_qa_last_seen = datetime.now(timezone.utc)
+        return {"job_id": job_id, "state": "completed" if report.status.value == "passed" else "partial",
+                "qa_status": report.status.value, "qa_run_id": report.qa_run_id}
 
     @app.get("/v1/integrations/{integration_id}/qa")
     def list_integration_qa(

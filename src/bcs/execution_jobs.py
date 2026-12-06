@@ -31,7 +31,7 @@ def _safe_failure_summary(exc: Exception) -> str:
 
 class ExecutionJobService:
     def __init__(self, store, scheduler, *, execution_handler=None, worker_id=None, lease_seconds=300,
-                 poll_seconds=0.5):
+                 poll_seconds=0.5, excluded_job_types=()):
         if not callable(getattr(store, "enqueue_execution_job", None)):
             raise TypeError("A durable execution-job store is required.")
         if not callable(getattr(scheduler, "dispatch_plan", None)):
@@ -40,6 +40,12 @@ class ExecutionJobService:
             raise ValueError("lease_seconds must be between 15 and 86400.")
         if not isinstance(poll_seconds, (int, float)) or not 0.05 <= poll_seconds <= 30:
             raise ValueError("poll_seconds must be between 0.05 and 30.")
+        excluded = tuple(excluded_job_types)
+        allowed_job_types = {"tasks", "integration_qa", "build_request"}
+        if (len(set(excluded)) != len(excluded)
+            or any(item not in allowed_job_types for item in excluded)):
+            raise ValueError("excluded_job_types contains an unsupported or duplicate job type.")
+        self.excluded_job_types = excluded
         self.store = store
         self.scheduler = scheduler
         if execution_handler is not None and not callable(execution_handler):
@@ -86,7 +92,8 @@ class ExecutionJobService:
     def run_once(self):
         now = datetime.now(timezone.utc)
         job = self.store.claim_next_execution_job(
-            worker_id=self.worker_id, now=now, lease_seconds=self.lease_seconds
+            worker_id=self.worker_id, now=now, lease_seconds=self.lease_seconds,
+            exclude_job_types=self.excluded_job_types,
         )
         if job is None:
             return None

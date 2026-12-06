@@ -1,0 +1,54 @@
+# Remote executable QA agent
+
+BCS can keep its API/control plane on Railway while executing integration QA on a trusted Windows host with Docker Desktop. The agent is **pull-only**: it makes outbound HTTPS requests to BCS, exposes no listener, and does not publish the Docker daemon.
+
+## Security model
+
+- Railway queues `integration_qa` execution jobs and excludes them from its ordinary background worker when `BCS_QA_REMOTE_AGENT_ENABLED=true`.
+- A dedicated worker principal needs only `qa:agent` and `integrations:read`. Keep the human token set intact; add the worker digest through `BCS_API_TOKEN_HASHES_EXTRA`.
+- The agent downloads the exact integrated commit archive over authenticated HTTPS, rejects path traversal and symlinks, and extracts it into a temporary directory.
+- Each check runs in the operator-selected, locally allowlisted image with network disabled, a read-only root filesystem, read-only workspace mount, dropped Linux capabilities, no-new-privileges, PID/memory/CPU limits, and a bounded timeout/output size.
+- The API rebuilds the QA report from the trusted server-side profile and observed process results. It does not accept a worker-supplied command or QA status.
+- Do not expose the Docker socket or enable a public TCP Docker endpoint.
+
+## Railway environment
+
+Configure these only after creating a dedicated worker token and storing its SHA-256 digest (never the plaintext token) in `BCS_API_TOKEN_HASHES_EXTRA`:
+
+- `BCS_QA_REMOTE_AGENT_ENABLED=true`
+- `BCS_QA_DOCKER_IMAGE=bcs-qa-python:3.14`
+- `BCS_QA_ALLOWED_IMAGES=bcs-qa-python:3.14`
+- `BCS_QA_ALLOWED_EXECUTABLES=python`
+- `BCS_QA_PROFILES_JSON={"python-unit-tests":[{"check_id":"pytest","name":"Python unit tests","argv":["python","-B","-m","pytest","-p","no:cacheprovider","-q"]}]}`
+
+The selected Docker image must exist on the local agent host. The same image name is allowlisted by the API and configured locally; Railway does not need a Docker daemon.
+
+## Agent environment
+
+Set these variables in the agent process or its scheduled-task launcher:
+
+- `BCS_REMOTE_QA_API_BASE_URL=https://bcs-api-development.up.railway.app`
+- `BCS_REMOTE_QA_AGENT_TOKEN_FILE` to a local file containing only the dedicated bearer token
+- `BCS_REMOTE_QA_DOCKER_IMAGE=bcs-qa-python:3.14`
+- `BCS_REMOTE_QA_ALLOWED_EXECUTABLES=python`
+- Optional: `BCS_REMOTE_QA_CHECK_TIMEOUT_SECONDS=300`, `BCS_REMOTE_QA_POLL_SECONDS=10`
+
+Build the image locally from the repository root with `docker build -f Dockerfile.qa -t bcs-qa-python:3.14 .`.
+
+Run once for a connectivity check with:
+
+```powershell
+python scripts/bcs_remote_qa_agent.py --once
+```
+
+Run continuously with:
+
+```powershell
+python scripts/bcs_remote_qa_agent.py
+```
+
+The agent verifies Docker availability before polling. `/health` reports `remote_runner_waiting_for_agent` until the agent polls, and `remote_runner_ready` while a verified agent has checked in within the last 120 seconds. A successful poll proves connectivity, not that a QA job has passed; job results are recorded separately.
+
+## Current rollout boundary
+
+This bridge is implemented and locally tested, but it is not yet activated on Railway. Do not set the Railway feature flag until the dedicated worker token is securely installed on the host and its hash is configured on Railway. Do not merge the draft PR or deploy production as part of this development rollout.

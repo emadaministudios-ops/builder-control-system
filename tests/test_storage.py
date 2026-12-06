@@ -426,6 +426,24 @@ class SQLiteOrchestrationStoreTests(unittest.TestCase):
             ))
             store.close()
 
+
+    def test_execution_job_claim_filters_by_type_and_exclusions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = SQLiteOrchestrationStore(Path(folder) / "jobs.sqlite3")
+            now = datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc)
+            store.enqueue_execution_job(job_id="qa-first", task_ids=("i-1",), requested_by="owner", now=now, job_type="integration_qa")
+            store.enqueue_execution_job(job_id="build-second", task_ids=(), requested_by="owner", now=now, job_type="build_request")
+            store.enqueue_execution_job(job_id="tasks-third", task_ids=("t-1",), requested_by="owner", now=now, job_type="tasks")
+            build = store.claim_next_execution_job(worker_id="builder", now=now, lease_seconds=30, job_type="build_request")
+            self.assertEqual(build["job_id"], "build-second")
+            qa = store.claim_next_execution_job(worker_id="qa-agent", now=now, lease_seconds=30, exclude_job_types=("tasks", "build_request"))
+            self.assertEqual(qa["job_id"], "qa-first")
+            normal = store.claim_next_execution_job(worker_id="normal", now=now, lease_seconds=30, exclude_job_types=("integration_qa",))
+            self.assertEqual(normal["job_id"], "tasks-third")
+            with self.assertRaises(StorageError):
+                store.claim_next_execution_job(worker_id="bad", now=now, lease_seconds=30, exclude_job_types=("unknown",))
+            store.close()
+
     def test_memory_database_supported(self):
         with SQLiteOrchestrationStore(":memory:") as store:
             store.save_task(self.record())
