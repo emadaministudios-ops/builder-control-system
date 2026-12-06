@@ -241,5 +241,3 @@ These foundations do not yet constitute a fully autonomous live builder. In part
 9. End-to-end verification with real model and sandbox environments.
 
 Each step must be small, verified and committed to `development`. Promotion to `main` requires review and explicit owner approval.
-
-[executed on device: EMDstudios (0ce30ac0-cc98-4f18-84b9-5ab301d3df1d)]
