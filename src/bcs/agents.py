@@ -149,9 +149,16 @@ class ModelWorker:
         except (TypeError, json.JSONDecodeError) as exc:
             raise ValueError("Model response was not valid JSON.") from exc
         required = {"summary", "edits", "blockers"}
-        optional = {"consultation_disposition", "consultation_reason"}
-        if not isinstance(data, dict) or not required.issubset(data) or set(data) - required - optional:
-            raise ValueError("Model response did not match the worker result schema.")
+        if not isinstance(data, dict):
+            raise ValueError("Model response must be a JSON object.")
+        missing = required - set(data)
+        if missing:
+            raise ValueError(
+                "Model response is missing required fields: " + ", ".join(sorted(missing))
+            )
+        # Ignore harmless top-level model metadata (for example, a provider's
+        # auxiliary reasoning field). Only the explicit worker contract below is
+        # consumed; each file edit remains strictly validated.
         disposition = data.get("consultation_disposition", "unknown")
         reason = data.get("consultation_reason", "")
         if disposition not in {"followed", "partially_followed", "not_followed", "unknown"}:
@@ -228,8 +235,9 @@ class ModelWorker:
                                     "Your previous JSON response failed validation: "
                                     + str(exc)[:200]
                                     + ". Return a corrected JSON object only, with exactly "
-                                    "the required keys summary, edits, blockers, "
-                                    "consultation_disposition, and consultation_reason. "
+                                    "the required keys summary, edits, and blockers; optional "
+                                    "consultation_disposition and consultation_reason are allowed. "
+                                    "Extra top-level metadata may be included but is ignored. "
                                     "Each edit must contain only path and content. Do not "
                                     "use Markdown fences or add any other keys."
                                 ),
