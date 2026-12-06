@@ -117,6 +117,36 @@ class ModelWorkerTests(unittest.TestCase):
         self.assertIn("blockers", result.summary)
         self.assertEqual(len(providers.calls), 2)
 
+    def test_worker_ignores_untrusted_per_edit_metadata(self):
+        providers = FakeProviders(
+            '{"summary":"Created file","edits":[{"path":"src/metadata.py",'
+            '"content":"safe","description":"ignored","operation":"create"}],'
+            '"blockers":[]}'
+        )
+        worker = ModelWorker(
+            worker_id="frontend-worker", role="frontend-developer",
+            providers=providers, gateway_factory=lambda task: self.gateway(task),
+        )
+        result = worker(self.task)
+        self.assertEqual(result.status, WorkerResultStatus.COMPLETED)
+        self.assertEqual(result.changed_files, ("src/metadata.py",))
+        self.assertEqual((self.root / "src/metadata.py").read_text(), "safe")
+        self.assertEqual(len(providers.calls), 1)
+
+    def test_worker_still_rejects_edit_without_path_or_content(self):
+        providers = FakeProviders(
+            '{"summary":"Malformed edit","edits":[{"path":"src/missing.py",'
+            '"description":"content omitted"}],"blockers":[]}'
+        )
+        worker = ModelWorker(
+            worker_id="frontend-worker", role="frontend-developer",
+            providers=providers, gateway_factory=lambda task: self.gateway(task),
+        )
+        result = worker(self.task)
+        self.assertEqual(result.status, WorkerResultStatus.ERROR)
+        self.assertIn("path and content", result.summary)
+        self.assertFalse((self.root / "src/missing.py").exists())
+
     def test_worker_reports_bounded_consultation_adoption(self):
         providers = FakeProviders(
             '{"summary":"Implemented after considering advice","edits":['
@@ -304,6 +334,34 @@ class ModelWorkerTests(unittest.TestCase):
         result = worker(task)
         self.assertEqual(result.status, WorkerResultStatus.BLOCKED)
         self.assertIn("Missing user-provided content", result.blockers[0])
+
+    def test_python_builder_gets_discoverable_unittest_convention(self):
+        providers = FakeProviders(
+            '{"summary":"Created Python source and tests.","edits":['
+            '{"path":"text_utils.py","content":"def slugify(text): return text"},'
+            '{"path":"tests/test_text_utils.py","content":"import unittest\\n"}],'
+            '"blockers":[]}'
+        )
+        worker = ModelWorker(
+            worker_id="builder-worker",
+            role="builder",
+            providers=providers,
+            gateway_factory=lambda task: self.gateway(task),
+        )
+        task = WorkerTask(
+            task_id="builder-python-tests", parent_task_id="",
+            role="builder",
+            objective="Create a Python module and add focused unit tests.",
+            acceptance_criteria=("Add tests for the Python module.",),
+            evidence_refs=(),
+            request_context="Original user request: Create a Python utility and add tests.",
+        )
+        result = worker(task)
+        self.assertEqual(result.status, WorkerResultStatus.COMPLETED)
+        prompt = providers.calls[0][0][1]["content"]
+        self.assertIn("tests/test_*.py", prompt)
+        self.assertIn("unittest.TestCase", prompt)
+        self.assertIn("Keep test cases out of production modules", prompt)
 
     def test_builder_gets_controller_docx_packaging_contract(self):
         providers = FakeProviders(
