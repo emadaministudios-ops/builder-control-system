@@ -1,4 +1,3 @@
-"""Authenticated FastAPI control plane for BCS.
 
 Run with: uvicorn bcs.api:create_app --factory
 """
@@ -998,3 +997,329 @@ def create_app(
         }
 
     @app.post("/v1/tasks/dispatch", status_code=status.HTTP_202_ACCEPTED)
+    def dispatch_tasks(        payload: TaskDispatchInput,
+        principal: Principal = Depends(require_principal),
+    ):
+        require_scope(principal, "tasks:execute")
+        if principal.actor_type.value != "human":
+            raise HTTPException(status_code=403, detail="Only an authenticated human may enqueue task execution.")
+        if len(set(payload.task_ids)) != len(payload.task_ids):
+            raise HTTPException(status_code=422, detail="A dispatch request may contain each task only once.")
+        try:
+            records = []
+            for task_id in payload.task_ids:
+                record = active_runtime.orchestrator.get_task(task_id)
+                if record is None:
+                    raise KeyError(task_id)
+                records.append(record)
+            selected = set(payload.task_ids)
+            if any(set(record.task.dependency_ids) - selected for record in records):
+                raise ValueError("Dispatch request must include every task prerequisite.")
+            job = active_job_service.enqueue(payload.task_ids, principal.actor_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="A submitted task does not exist.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"job": _json_value(job), "status_url": f"/v1/execution-jobs/{job['job_id']}"}
+
+    @app.get("/v1/execution-jobs")
+    def list_execution_jobs(principal: Principal = Depends(require_principal)):
+        require_scope(principal, "tasks:read")
+        jobs = active_runtime.store.list_execution_jobs(requested_by=principal.actor_id)
+        return {"jobs": _json_value(jobs)}
+
+    @app.get("/v1/execution-jobs/{job_id}")
+    def get_execution_job(job_id: str, principal: Principal = Depends(require_principal)):
+        require_scope(principal, "tasks:read")
+        job = active_runtime.store.get_execution_job(job_id)
+        if job is None or job["requested_by"] != principal.actor_id:
+            raise HTTPException(status_code=404, detail="Execution job not found.")
+        return {"job": _json_value(job)}
+
+    @app.get("/v1/approvals")
+    def list_approvals(principal: Principal = Depends(require_principal)):
+        require_scope(principal, "approvals:read")
+        records = active_runtime.store.list_approvals()
+        return {"approvals": [_approval_view(record) for record in records]}
+
+    @app.post("/v1/approvals/{request_id}/decision")
+    def decide_approval(
+        request_id: str,
+        decision: ApprovalDecisionInput,
+        principal: Principal = Depends(require_principal),
+    ):
+        require_scope(principal, "approvals:decide")
+        if principal.actor_type.value != "human":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only an authenticated human principal may decide approvals.",
+            )
+        try:
+            record = active_runtime.approvals.decide(
+                request_id,
+                actor_id=principal.actor_id,
+                actor_type=principal.actor_type,
+                approved=decision.approved,
+                reason=decision.reason,
+            )
+        except ApprovalError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+            ) from exc
+        return {"approval": _approval_view(record)}
+
+    @app.get("/v1/feedback/{task_id}")
+    def get_feedback(
+        task_id: str,
+        principal: Principal = Depends(require_principal),
+    ):
+        require_scope(principal, "tasks:read")
+        snapshot = active_runtime.feedback.get_snapshot(task_id)
+        if snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feedback history not found.")
+        return {
+            "task_id": snapshot.task_id,
+            "state": snapshot.state.value,
+            "cycles_remaining": snapshot.cycles_remaining,
+            "cycles": [
+                {
+                    "qa_run_id": cycle.qa_run_id,
+                    "cycle_number": cycle.cycle_number,
+                    "report_status": cycle.report_status.value,
+                    "state": cycle.state.value,
+                    "instruction": cycle.instruction,
+                }
+                for cycle in snapshot.cycles
+            ],
+        }
+
+    @app.post("/v1/integrations", status_code=status.HTTP_201_CREATED)
+    def create_integration(
+        payload: IntegrationCreateInput,
+        principal: Principal = Depends(require_principal),
+    ):
+        require_scope(principal, "tasks:execute")
+        if principal.actor_type.value != "human":
+            raise HTTPException(status_code=403, detail="Only an authenticated human may integrate completed work.")
+        manager = app.state.bcs_git_manager
+        if manager is None:
+            raise HTTPException(status_code=503, detail="Persistent project workspaces are not configured.")
+        try:
+            result = active_runtime.integrate_completed_work(
+                manager=manager,
+                integration_id=payload.integration_id,
+                workspace_group_ids=payload.workspace_group_ids,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="A workspace group was not found.") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)[:1000]) from exc
+        return {
+            "integration": {
+                "integration_id": result.integration_id,
+                "branch": result.branch,
+                "status": result.status,
+                "included_groups": list(result.included_groups),
+                "commit_sha": result.commit_sha,
+                "conflicts": list(result.conflicts),
+                "reason": result.reason,
+                "download_url": (
+                    f"/v1/integrations/{result.integration_id}/download"
+                    if result.status == "awaiting_qa" else None
+                ),
+            }
+        }
+
+    @app.get("/v1/integrations")
+    def list_integrations(principal: Principal = Depends(require_principal)):
+        require_scope(principal, "integrations:read")
+        integrations = []
+        for item in active_runtime.integration_history():
+            view = {key: value for key, value in item.items() if key != "path"}
+            if item.get("status") == "awaiting_qa":
+                view["download_url"] = f"/v1/integrations/{item['integration_id']}/download"
+            integrations.append(_json_value(view))
+        return {"integrations": integrations}
+
+    @app.get("/v1/integrations/{integration_id}/download")
+    def download_integration(integration_id: str, principal: Principal = Depends(require_principal)):
+        require_scope(principal, "tasks:read")
+        manager = app.state.bcs_git_manager
+        if manager is None:
+            raise HTTPException(status_code=503, detail="Persistent project workspaces are not configured.")
+        integration = next(
+            (item for item in active_runtime.integration_history()
+             if item["integration_id"] == integration_id),
+            None,
+        )
+        if integration is None:
+            raise HTTPException(status_code=404, detail="Integration not found.")
+        if integration.get("status") != "awaiting_qa":
+            raise HTTPException(status_code=409, detail="Integration is not available for download.")
+        try:
+            checkout = Path(integration["path"]).resolve(strict=True)
+            trusted_root = manager.worktree_root.resolve(strict=True)
+            checkout.relative_to(trusted_root)
+            head = manager._run(["rev-parse", "HEAD"], cwd=checkout).stdout.strip()
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            raise HTTPException(status_code=404, detail="Trusted integration checkout was not found.") from exc
+        if head != integration.get("commit_sha"):
+            raise HTTPException(status_code=409, detail="Integration checkout no longer matches its recorded commit.")
+        working_tree = manager._run(
+            ["status", "--porcelain", "--untracked-files=all"], cwd=checkout
+        ).stdout.strip()
+        if working_tree:
+            raise HTTPException(status_code=409, detail="Integration checkout has uncommitted changes.")
+        archive = BytesIO()
+        total_bytes = 0
+        file_count = 0
+        try:
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                for path in checkout.rglob("*"):
+                    relative = path.relative_to(checkout)
+                    if (
+                        any(part.lower() in _IGNORED_ARCHIVE_PARTS for part in relative.parts)
+                        or path.is_symlink()
+                        or not path.is_file()
+                        or path.suffix.lower() in {".pyc", ".pyo", ".log", ".tmp"}
+                    ):
+                        continue
+                    lower_name = path.name.lower()
+                    if (
+                        lower_name in _SENSITIVE_ARCHIVE_NAMES
+                        or lower_name.startswith(".env")
+                        or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
+                    ):
+                        continue
+                    size = path.stat().st_size
+                    total_bytes += size
+                    file_count += 1
+                    if total_bytes > 50 * 1024 * 1024 or file_count > 5000:
+                        raise HTTPException(status_code=413, detail="Integration archive exceeds download limits.")
+                    bundle.write(path, arcname=relative.as_posix())
+        except HTTPException:
+            raise
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Integration archive could not be created.") from exc
+        archive.seek(0)
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "-", integration_id)[:80] or "integration"
+        return StreamingResponse(
+            iter([archive.getvalue()]),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}.zip"'},
+        )
+
+    @app.post("/v1/integrations/{integration_id}/qa", status_code=status.HTTP_202_ACCEPTED)
+    def enqueue_integration_qa(
+        integration_id: str,
+        payload: IntegrationQAInput,
+        principal: Principal = Depends(require_principal),
+    ):
+        require_scope(principal, "qa:execute")
+        if principal.actor_type.value != "human":
+            raise HTTPException(status_code=403, detail="Only an authenticated human may enqueue integration QA.")
+        manager = app.state.bcs_git_manager
+        if manager is None:
+            raise HTTPException(status_code=503, detail="Trusted Git worktrees are not configured.")
+        profile = app.state.bcs_qa_profiles.get(payload.profile_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail="QA profile not found or not configured.")
+        if (not app.state.bcs_qa_docker_image
+            or app.state.bcs_qa_docker_image not in app.state.bcs_qa_allowed_images):
+            raise HTTPException(status_code=503, detail="An allowlisted BCS QA Docker image is not configured.")
+        integration = next(
+            (item for item in active_runtime.integration_history()
+             if item["integration_id"] == integration_id), None
+        )
+        if integration is None:
+            raise HTTPException(status_code=404, detail="Integration not found.")
+        if integration["status"] != "awaiting_qa":
+            raise HTTPException(status_code=409, detail="Integration is not awaiting QA.")
+        try:
+            job = active_job_service.enqueue_workflow(
+                "integration_qa", (integration_id,), principal.actor_id,
+                metadata={
+                    "integration_id": integration_id,
+                    "profile_id": payload.profile_id,
+                    "commit_sha": integration["commit_sha"],
+                },
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "job": _json_value(job),
+            "status_url": f"/v1/execution-jobs/{job['job_id']}",
+            "qa_history_url": f"/v1/integrations/{integration_id}/qa",
+        }
+
+    @app.get("/v1/integrations/{integration_id}/qa")
+    def list_integration_qa(
+        integration_id: str,
+        principal: Principal = Depends(require_principal),
+    ):
+        require_scope(principal, "integrations:read")
+        if not any(item["integration_id"] == integration_id for item in active_runtime.integration_history()):
+            raise HTTPException(status_code=404, detail="Integration not found.")
+        return {"assessments": _json_value(active_runtime.integration_qa_history(integration_id))}
+
+    @app.get("/v1/integration-promotions")
+    def list_integration_promotions(principal: Principal = Depends(require_principal)):
+        require_scope(principal, "integrations:read")
+        return {"promotion_requests": _json_value(active_runtime.integration_promotion_history())}
+
+    @app.post("/v1/integrations/{integration_id}/promotion-requests", status_code=status.HTTP_201_CREATED)
+    def request_integration_promotion(
+        integration_id: str,
+        principal: Principal = Depends(require_principal),
+    ):
+        require_scope(principal, "integrations:promote")
+        if principal.actor_type.value != "human":
+            raise HTTPException(status_code=403, detail="Only an authenticated human may request promotion.")
+        manager = app.state.bcs_git_manager
+        if manager is None:
+            raise HTTPException(status_code=503, detail="Git promotion is not configured on this API instance.")
+        try:
+            approval = active_runtime.request_integration_promotion(
+                manager=manager, integration_id=integration_id
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Integration not found.") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"approval": _approval_view(approval)}
+
+    @app.post("/v1/integration-promotions/{request_id}/execute")
+    def execute_integration_promotion(
+        request_id: str,
+        principal: Principal = Depends(require_principal),
+    ):
+        require_scope(principal, "integrations:promote")
+        if principal.actor_type.value != "human":
+            raise HTTPException(status_code=403, detail="Only an authenticated human may execute promotion.")
+        manager = app.state.bcs_git_manager
+        if manager is None:
+            raise HTTPException(status_code=503, detail="Git promotion is not configured on this API instance.")
+        try:
+            record = active_runtime.promote_integration(manager=manager, request_id=request_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Promotion request not found.") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"promotion": _json_value(record)}
+
+    dashboard_dir = Path(__file__).resolve().parents[2] / "dashboard"
+    if dashboard_dir.is_dir():
+        @app.get("/", include_in_schema=False)
+        def dashboard_home():
+            return RedirectResponse(url="/dashboard/")
+
+        app.mount(
+            "/dashboard",
+            StaticFiles(directory=str(dashboard_dir), html=True),
+            name="dashboard",
+        )
+
+    return app
+
+
+__all__ = ["create_app"]
