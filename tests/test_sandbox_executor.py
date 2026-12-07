@@ -88,7 +88,7 @@ class SandboxExecutorTests(unittest.TestCase):
             allowed_images=frozenset({"python:3.12-slim"}),
             read_only_workspace=False, popen_factory=popen,
         )
-        result = executor.execute("package-1", ("python", "-c", "print('ok')"))
+        result = executor.execute("package-1", ("python", "-m", "unittest"))
         self.assertEqual(result.status, "completed")
         mount = popen.call_args.args[0][popen.call_args.args[0].index("--mount") + 1]
         self.assertFalse(mount.endswith(",readonly"))
@@ -136,7 +136,7 @@ class SandboxExecutorTests(unittest.TestCase):
         self.approvals.decide(
             "same-id", actor_id="owner-1", actor_type=ActorType.HUMAN, approved=True
         )
-        changed = executor.execute("same-id", ("python", "-c", "print('different')"))
+        changed = executor.execute("same-id", ("python", "-m", "pytest"))
         self.assertEqual(changed.status, "blocked")
         popen.assert_not_called()
 
@@ -167,6 +167,33 @@ class SandboxExecutorTests(unittest.TestCase):
         changed = writable.execute("same-mount", ("python", "-m", "pytest"))
         self.assertEqual(changed.status, "blocked")
         popen.assert_not_called()
+
+    def test_arbitrary_worker_commands_are_blocked_before_docker(self):
+        popen = Mock(return_value=FakeProcess())
+        executor = DockerSandboxExecutor(
+            workspace=self.workspace, context=self.context, approvals=self.approvals,
+            docker_executable="docker", image="python:3.12-slim",
+            allowed_images=frozenset({"python:3.12-slim"}), popen_factory=popen,
+        )
+        for argv in (
+            ("python", "-c", "import shutil; shutil.rmtree('/workspace')"),
+            ("python", "arbitrary.py"),
+            ("powershell", "-Command", "Remove-Item -Recurse /workspace"),
+            ("bash", "-lc", "rm -rf /workspace"),
+        ):
+            with self.subTest(argv=argv):
+                result = executor.execute("blocked-" + str(len(argv)), argv)
+                self.assertEqual(result.status, "blocked")
+        popen.assert_not_called()
+
+    def test_python_test_runner_profiles_are_allowlisted(self):
+        for argv in (
+            ("python", "-m", "unittest"),
+            ("python3", "-m", "pytest", "-q"),
+            ("python", "-B", "-m", "pytest", "-p", "no:cacheprovider"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(DockerSandboxExecutor._is_allowlisted_test_command(argv))
 
     def test_missing_capability_blocks_before_docker(self):
         denied = PolicyContext(

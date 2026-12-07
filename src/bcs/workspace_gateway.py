@@ -98,12 +98,18 @@ class WorkspaceToolGateway:
         if blocked is not None:
             return blocked
         try:
+            target = self._workspace.resolve_path(path, must_exist=True)
+            relative = target.relative_to(self._workspace.root)
+            if any(part.casefold() == ".git" for part in relative.parts):
+                return GatewayResult("blocked", "Repository metadata is not accessible to model workers.")
+            if not target.is_file():
+                return GatewayResult("error", "Requested workspace path is not a file.")
             return GatewayResult(
                 "completed",
                 "Read access authorized.",
-                content=self._workspace.read_text(path),
+                content=target.read_text(encoding="utf-8"),
             )
-        except (OSError, UnicodeError, WorkspaceError) as exc:
+        except (OSError, UnicodeError, WorkspaceError, ValueError) as exc:
             return GatewayResult("error", str(exc))
 
     def edit_file(
@@ -124,6 +130,9 @@ class WorkspaceToolGateway:
             return blocked
         try:
             target = self._workspace.resolve_path(path)
+            relative = target.relative_to(self._workspace.root)
+            if any(part.casefold() == ".git" for part in relative.parts):
+                return GatewayResult("blocked", "Repository metadata cannot be modified by model workers.")
             if target.exists() and not target.is_file():
                 return GatewayResult("error", "Requested workspace path is not a file.")
             target.parent.mkdir(parents=True, exist_ok=True)

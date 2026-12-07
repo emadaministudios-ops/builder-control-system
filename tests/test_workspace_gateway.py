@@ -129,6 +129,21 @@ class WorkspaceGatewayTests(unittest.TestCase):
         self.assertEqual(result.status, "blocked")
         self.assertIsNone(result.content)
 
+    def test_git_metadata_cannot_be_read_or_modified(self):
+        git_dir = self.root / ".git"
+        git_dir.mkdir()
+        config = git_dir / "config"
+        config.write_text("original-config", encoding="utf-8")
+        gateway = self.gateway()
+        read = gateway.read_file("read-git-config", ".git/config", now=NOW)
+        edit = gateway.edit_file("edit-git-config", ".git/config", "malicious", now=NOW)
+        nested = gateway.edit_file("edit-nested-git", "nested/.git/hooks/pre-commit", "malicious", now=NOW)
+        self.assertEqual(read.status, "blocked")
+        self.assertEqual(edit.status, "blocked")
+        self.assertEqual(nested.status, "blocked")
+        self.assertEqual(config.read_text(encoding="utf-8"), "original-config")
+        self.assertFalse((self.root / "nested").exists())
+
     def test_expired_approval_never_writes(self):
         gateway = self.gateway(OperatingMode.SUPERVISED)
         gateway.edit_file("edit-expired", "hello.txt", "no", now=NOW)
