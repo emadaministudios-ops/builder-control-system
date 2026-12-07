@@ -200,15 +200,39 @@ class OpenAICompatibleProvider:
         else:
             payload_data["temperature"] = temperature
             payload_data["max_tokens"] = max_tokens
-        if (
+        is_groq_gpt_oss = (
             self.config.base_url.lower().rstrip("/") == "https://api.groq.com/openai/v1"
             and self.config.model.startswith("openai/gpt-oss")
-        ):
-            # Groq's GPT-OSS models may spend the entire small completion budget
-            # on reasoning and return empty message.content unless reasoning is
-            # explicitly kept low and hidden.
+        )
+        if is_groq_gpt_oss:
+            # Groq recommends placing instructions in user messages rather than
+            # system messages for GPT-OSS. Fold trusted system instructions into
+            # the first user message to avoid provider HTTP 400 responses while
+            # preserving their precedence and the rest of the conversation order.
+            system_instructions = "\n\n".join(
+                item["content"] for item in normalized if item["role"] == "system"
+            )
+            if system_instructions:
+                normalized = [item for item in normalized if item["role"] != "system"]
+                prefix = "Highest-priority instructions:\n" + system_instructions + "\n\n"
+                user_index = next(
+                    (index for index, item in enumerate(normalized) if item["role"] == "user"),
+                    None,
+                )
+                if user_index is None:
+                    normalized.insert(0, {"role": "user", "content": prefix})
+                else:
+                    normalized[user_index] = {
+                        "role": "user",
+                        "content": prefix + normalized[user_index]["content"],
+                    }
+            # GPT-OSS uses hidden low-effort reasoning for bounded worker calls.
+            # Groq's current API prefers max_completion_tokens over deprecated
+            # max_tokens; use the supported field for this model family.
             payload_data["reasoning_effort"] = "low"
             payload_data["reasoning_format"] = "hidden"
+            payload_data["max_completion_tokens"] = payload_data.pop("max_tokens")
+            payload_data["messages"] = normalized
         if json_mode:
             payload_data["response_format"] = {"type": "json_object"}
         payload = json.dumps(

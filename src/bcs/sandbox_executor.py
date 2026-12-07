@@ -62,6 +62,28 @@ class DockerSandboxExecutor:
         self._popen = popen_factory
         self._cleanup_runner = cleanup_runner
 
+    @staticmethod
+    def _is_allowlisted_test_command(argv: Sequence[str]) -> bool:
+        """Accept only standard Python test-runner entry points from workers.
+
+        Test code itself is untrusted and runs in a networkless container. The
+        command vector must still be a known test runner; arbitrary Python
+        scripts, command snippets, shells and package managers are not permitted.
+        """
+        if not argv or not isinstance(argv[0], str):
+            return False
+        executable = argv[0].replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if executable not in {"python", "python3"}:
+            return False
+        arguments = list(argv[1:])
+        while arguments and arguments[0] in {"-B", "-I", "-u"}:
+            arguments.pop(0)
+        return (
+            len(arguments) >= 2
+            and arguments[0] == "-m"
+            and arguments[1] in {"pytest", "unittest"}
+        )
+
     def execute(
         self,
         request_id: str,
@@ -75,6 +97,11 @@ class DockerSandboxExecutor:
             return ExecutionResult("error", "Command must be a non-empty argument vector.")
         if any(not isinstance(arg, str) or "\x00" in arg for arg in argv) or not argv[0]:
             return ExecutionResult("error", "Command arguments must be NUL-free strings and start with an executable.")
+        if not self._is_allowlisted_test_command(argv):
+            return ExecutionResult(
+                "blocked",
+                "Only allowlisted Python pytest or unittest commands may use the tests.run capability.",
+            )
         arguments = {
             "argv": list(argv),
             "image": self._image,

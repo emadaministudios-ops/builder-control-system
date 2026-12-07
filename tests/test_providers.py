@@ -166,23 +166,33 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         self.assertNotIn("temperature", payload)
         self.assertNotIn("max_tokens", payload)
 
-    def test_groq_gpt_oss_uses_low_hidden_reasoning(self):
+    def test_groq_gpt_oss_folds_system_instructions_and_uses_current_parameters(self):
         config = ProviderConfig(
             "groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b",
             api_key_env="BCS_TEST_GROQ_KEY",
         )
-        fake = FakeResponse(response_body())
+        fake = FakeResponse(response_body('{"summary":"ok","edits":[],"blockers":[]}'))
         with patch.dict(os.environ, {"BCS_TEST_GROQ_KEY": "test-secret"}):
             with patch("urllib.request.urlopen", return_value=fake) as open_url:
                 OpenAICompatibleProvider(config).complete(
-                    [{"role": "user", "content": "Reply with a short answer."}],
-                    temperature=0, max_tokens=32,
+                    [
+                        {"role": "system", "content": "You are a trusted code specialist."},
+                        {"role": "user", "content": "Create a small calculator."},
+                    ],
+                    temperature=0.1, max_tokens=2048, json_mode=True,
                 )
         request = open_url.call_args.args[0]
         payload = json.loads(request.data.decode("utf-8"))
         self.assertEqual(payload["reasoning_effort"], "low")
         self.assertEqual(payload["reasoning_format"], "hidden")
-        self.assertEqual(payload["max_tokens"], 32)
+        self.assertEqual(payload["max_completion_tokens"], 2048)
+        self.assertNotIn("max_tokens", payload)
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+        self.assertEqual(len(payload["messages"]), 1)
+        self.assertEqual(payload["messages"][0]["role"], "user")
+        self.assertIn("Highest-priority instructions:", payload["messages"][0]["content"])
+        self.assertIn("You are a trusted code specialist.", payload["messages"][0]["content"])
+        self.assertIn("Create a small calculator.", payload["messages"][0]["content"])
 
     def test_cloud_provider_uses_environment_credential(self):
         config = ProviderConfig(
