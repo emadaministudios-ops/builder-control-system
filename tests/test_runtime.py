@@ -199,7 +199,6 @@ class RuntimeCompositionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             values = {
                 "BCS_PLANNER_PROVIDER_ID": "ollama-planner",
-                "BCS_DEFAULT_PROVIDER": "cloud",
             }
             with patch.dict(os.environ, values, clear=True):
                 with create_runtime(
