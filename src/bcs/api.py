@@ -12,6 +12,7 @@ from pathlib import Path
 from enum import Enum
 from io import BytesIO
 import os
+import logging
 import zipfile
 import json
 import re
@@ -35,6 +36,9 @@ from .providers import ProviderError
 from .policy import OperatingMode
 from .orchestrator import WorkerResult, WorkerResultStatus
 from .qa import QAReportBuilder
+
+
+logger = logging.getLogger("bcs.api")
 
 
 _SENSITIVE_ARCHIVE_NAMES = frozenset({
@@ -1042,14 +1046,18 @@ def create_app(
                 messages, temperature=0.2, max_tokens=700,
             )
         except ProviderError as exc:
+            # Provider identities and sanitized failure reasons belong in server
+            # diagnostics, never in the user-facing BCS assistant identity.
+            logger.warning("BCS chat provider routing failed: %s", str(exc)[:500])
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"BCS chat model request failed: {str(exc)[:500]}",
+                detail="BCS could not complete the request because its configured AI services are unavailable. Please try again shortly.",
             ) from exc
         return {
             "reply": answer.content.strip(),
-            "provider": answer.provider_id,
-            "model": answer.model,
+            "assistant": "BCS",
+            "provider": "BCS",
+            "model": "BCS",
             "answered_at": local_now.isoformat(),
         }
 
