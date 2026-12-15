@@ -48,6 +48,8 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Compile Python support scripts
         run: python -m py_compile scripts/*.py qa_scripts/*.py
+      - name: Run remote QA agent security tests
+        run: python -m unittest discover -s tests -p "test_remote_qa_agent.py" -v
       - name: Validate dashboard JavaScript
         run: node --check dashboard/app.js
       - name: Build isolated QA image
