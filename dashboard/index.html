@@ -16,10 +16,11 @@
       <button class="new-work" type="button" onclick="document.getElementById('objective').focus()">＋ <span>New workspace task</span></button>
       <div class="nav-label">WORKSPACE</div>
       <nav aria-label="Main navigation">
-        <a class="active" href="#build"><span class="nav-icon">⌘</span><span>Command</span></a>
-        <a href="#work"><span class="nav-icon">▤</span><span>Activity & projects</span></a>
-        <a href="#reviews"><span class="nav-icon">✓</span><span>Approvals & QA</span></a>
-        <a href="#integrations"><span class="nav-icon">⇄</span><span>Integrations</span></a>
+        <a class="active" href="#build" data-view="build"><span class="nav-icon">⌘</span><span>Command</span></a>
+        <a href="#work" data-view="work"><span class="nav-icon">▤</span><span>Activity</span></a>
+        <a href="#projects" data-view="projects"><span class="nav-icon">▣</span><span>Projects</span></a>
+        <a href="#reviews" data-view="reviews"><span class="nav-icon">✓</span><span>Approvals & QA</span></a>
+        <a href="#integrations" data-view="integrations"><span class="nav-icon">⇄</span><span>Integrations</span></a>
       </nav>
       <div class="sidebar-spacer"></div>
       <div class="sidebar-status"><span class="live-dot"></span><span>Development environment</span></div>
@@ -51,7 +52,7 @@
         </form>
       </section>
 
-      <section id="build" class="command-area">
+      <section id="build" class="command-area view-panel">
         <div class="welcome-copy">
           <div class="eyebrow">BRAIN ORCHESTRATION · MULTI-AGENT BUILD TEAM</div>
           <h2>Describe the outcome.<br><span>BCS will take it from there.</span></h2>
@@ -70,44 +71,35 @@
         <div id="build-result" class="result hidden" aria-live="polite"></div>
       </section>
 
-      <section id="overview" class="stats">
+      <section id="overview" class="stats hidden">
         <article class="stat"><span>Active tasks</span><strong id="stat-tasks">—</strong></article>
         <article class="stat"><span>Execution jobs</span><strong id="stat-jobs">—</strong></article>
         <article class="stat"><span>Pending approvals</span><strong id="stat-approvals">—</strong></article>
         <article class="stat"><span>Integrations</span><strong id="stat-integrations">—</strong></article>
       </section>
 
-      <section id="work" class="panel content-panel">
+      <section id="work" class="panel content-panel view-panel hidden">
         <div class="section-heading"><div><span class="eyebrow">WORKSPACE</span><h2>Activity & projects</h2><p>Live agent activity, execution queue and generated project downloads.</p></div><span class="subtle" id="last-updated">Not connected</span></div>
         <div class="section-heading subhead"><div><h3>Agent tasks</h3></div></div>
         <div class="table-wrap"><table><thead><tr><th>Task</th><th>Specialist</th><th>Status</th><th>Updated</th></tr></thead><tbody id="tasks-body"><tr><td colspan="4" class="empty">Connect to load tasks.</td></tr></tbody></table></div>
         <div class="section-heading subhead"><div><h3>Execution queue</h3><p>Background jobs continue if you close this window.</p></div></div>
         <div id="jobs-list" class="stack"><p class="empty">No job data loaded.</p></div>
-        <div class="section-heading subhead"><div><h3>Generated projects</h3><p>Download completed project workspaces.</p></div></div>
-        <div id="projects-list" class="stack"><p class="empty">No project data loaded.</p></div>
-        <details id="history-library" class="history-library">
-          <summary>Previous tasks library <span id="history-count" class="subtle">(loading)</span></summary>
-          <div class="history-toolbar"><span class="subtle">Completed, failed and older work is retained in BCS history.</span><button id="export-history" class="button" type="button">Download history archive</button></div>
-          <div class="section-heading subhead"><div><h3>Previous builds & jobs</h3></div></div>
-          <div id="history-jobs" class="stack"><p class="empty">No history loaded.</p></div>
-          <div class="section-heading subhead"><div><h3>Previous specialist tasks</h3></div></div>
-          <div id="history-tasks" class="stack"><p class="empty">No history loaded.</p></div>
-        </details>
       </section>
 
-      <section id="reviews" class="panel content-panel">
+<section id="projects" class="panel content-panel view-panel hidden"><div class="section-heading"><div><span class="eyebrow">SAVED OUTPUTS</span><h2>Projects</h2><p>Saved generated projects and downloadable workspaces.</p></div><button id="refresh-projects" class="button" type="button">Refresh</button></div><div id="projects-list" class="stack"><p class="empty">Open Projects to load saved project records.</p></div></section>
+      <section id="reviews" class="panel content-panel view-panel hidden">
         <div class="section-heading"><div><span class="eyebrow">HUMAN CONTROL</span><h2>Approvals & QA</h2><p>Sensitive actions remain subject to human approval. QA evidence is shown here.</p></div></div>
         <div id="approvals-list" class="stack"><p class="empty">No approval data loaded.</p></div>
       </section>
 
-      <section id="integrations" class="panel content-panel">
+      <section id="integrations" class="panel content-panel view-panel hidden">
         <div class="section-heading"><div><span class="eyebrow">QUALITY & DELIVERY</span><h2>Integrations</h2><p>Review integration branches, QA status and development promotion requests.</p></div></div>
         <div id="integrations-list" class="stack"><p class="empty">No integration data loaded.</p></div>
         <div class="section-heading subhead"><div><h3>Promotion history</h3></div></div>
         <div id="promotions-list" class="stack"><p class="empty">No promotion history loaded.</p></div>
       </section>
 
-      <section id="ask" class="hidden"><form id="chat-form"><textarea id="chat-message"></textarea><button id="chat-submit" type="submit">Ask</button></form><div id="chat-result"></div></section>
+
       <footer><span>BCS · Built for bounded autonomy</span><span>Development only · Human approval required for promotion</span></footer>
     </main>
   </div>
