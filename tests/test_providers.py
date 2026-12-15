@@ -291,8 +291,8 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         with patch.dict(os.environ, values, clear=True):
             configs = provider_configs_from_environment()
         self.assertEqual(
-            {item.provider_id for item in configs},
-            {"ollama", "ollama-planner", "cloud"},
+            [item.provider_id for item in configs],
+            ["cloud", "ollama", "ollama-planner"],
         )
         ollama = next(item for item in configs if item.provider_id == "ollama")
         self.assertEqual(ollama.timeout_seconds, 123.0)
