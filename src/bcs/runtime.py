@@ -1375,7 +1375,7 @@ def create_runtime(
         for config in configs:
             providers.register(
                 config,
-                make_default=(config.provider_id == default_provider_id),
+                make_default=(config.provider_id == configured_default),
             )
         if providers.default_provider_id is not None and (
             providers.default_provider_id not in providers.provider_ids()
