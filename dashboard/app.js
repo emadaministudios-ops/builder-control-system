@@ -67,7 +67,7 @@
       $("last-updated").textContent="Updated "+new Date().toLocaleTimeString();
     } finally { state.refreshing=false; }
   }
-  $("connect-form").addEventListener("submit",async e=>{e.preventDefault();state.base=$("api-url").value.trim()||location.origin;state.token=$("api-token").value.trim();try{await api("/health");state.connected=true;$("connection-panel").classList.add("hidden");notice("Connected. Live BCS workspace data loaded.");await refresh();}catch(err){state.connected=false;notice(err.message,true);}});
+  $("connect-form").addEventListener("submit",async e=>{e.preventDefault();state.base=$("api-url").value.trim()||location.origin;state.token=$("api-token").value.trim();try{await api("/health");state.connected=true;$("connection-panel").classList.add("hidden");$("connection-label").textContent="API connected";notice("Connected. Live BCS workspace data loaded.");await refresh();}catch(err){state.connected=false;notice(err.message,true);}});
   $("chat-form").addEventListener("submit",async e=>{
     e.preventDefault();
     if(!state.connected)return notice("Connect to the BCS API first.",true);
@@ -88,7 +88,7 @@
     const blob=new Blob([JSON.stringify(payload,null,2)],{type:"application/json"});
     const url=URL.createObjectURL(blob);const link=document.createElement("a");link.href=url;link.download="BCS-Previous-Tasks-Library.json";document.body.appendChild(link);link.click();link.remove();URL.revokeObjectURL(url);
   });
-  $("build-form").addEventListener("submit",async e=>{e.preventDefault();if(!state.connected)return notice("Connect to the BCS API first.",true);const btn=$("build-submit");btn.disabled=true;btn.textContent="BRAIN is planning…";try{const criteria=$("criteria").value.split("\n").map(x=>x.trim()).filter(Boolean);const data=await api("/v1/builds",{method:"POST",body:JSON.stringify({objective:$("objective").value.trim(),acceptance_criteria:criteria})});$("build-result").innerHTML='<strong>Build accepted into the background queue.</strong><br>BCS will plan, execute specialists, review, integrate and prepare delivery without keeping this page request open.<br>Job: '+esc(data.job?.job_id)+'<br>Planning: '+esc(data.planning||"queued")+'<br>Status: '+esc(data.status_url);$("build-result").classList.remove("hidden");$("objective").value="";$("criteria").value="";await refresh();}catch(err){notice(err.message,true);}finally{btn.disabled=false;btn.textContent="✳ Plan & start build";}});
+  $("build-form").addEventListener("submit",async e=>{e.preventDefault();if(!state.connected)return notice("Connect to the BCS API first.",true);const btn=$("build-submit");btn.disabled=true;btn.textContent="BRAIN is planning…";try{const criteria=$("criteria").value.split("\n").map(x=>x.trim()).filter(Boolean);const data=await api("/v1/builds",{method:"POST",body:JSON.stringify({objective:$("objective").value.trim(),acceptance_criteria:criteria})});$("build-result").innerHTML='<strong>Build accepted into the background queue.</strong><br>BCS will plan, execute specialists, review, integrate and prepare delivery without keeping this page request open.<br>Job: '+esc(data.job?.job_id)+'<br>Planning: '+esc(data.planning||"queued")+'<br>Status: '+esc(data.status_url);$("build-result").classList.remove("hidden");$("objective").value="";$("criteria").value="";await refresh();}catch(err){notice(err.message,true);}finally{btn.disabled=false;btn.textContent="↑";}});
   document.addEventListener("click",async e=>{const b=e.target.closest("button");if(!b)return;try{
     if(b.dataset.approval){const reason=prompt("Optional reason for this decision:")||"";await api("/v1/approvals/"+encodeURIComponent(b.dataset.approval)+"/decision",{method:"POST",body:JSON.stringify({approved:b.dataset.decision==="true",reason})});notice("Approval decision recorded.");await refresh();}
     if(b.dataset.qa){const profile=prompt("Enter the server-configured QA profile ID:");if(!profile)return;const result=await api("/v1/integrations/"+encodeURIComponent(b.dataset.qa)+"/qa",{method:"POST",body:JSON.stringify({profile_id:profile})});notice("QA queued. Job: "+result.job.job_id);await refresh();}
@@ -106,6 +106,10 @@
       const blob=await response.blob();const url=URL.createObjectURL(blob);const link=document.createElement("a");link.href=url;link.download=b.dataset.downloadProject.replace(/[^a-zA-Z0-9_-]+/g,"-")+".zip";document.body.appendChild(link);link.click();link.remove();URL.revokeObjectURL(url);notice("Project ZIP download started.");
     }
   }catch(err){notice(err.message,true);}});
+  $("sidebar-toggle").addEventListener("click",()=>{$("app-shell").classList.toggle("sidebar-collapsed");});
+  $("connection-shortcut").addEventListener("click",()=>{$("connection-panel").classList.remove("hidden");$("connection-panel").scrollIntoView({behavior:"smooth",block:"center"});});
+  $("objective").addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="Enter"){$("build-form").requestSubmit();}});
+  $("build-form").addEventListener("submit",()=>{$("build-result").classList.remove("hidden");$("build-result").textContent="BCS has received your build request. Planning and execution status will appear here and in Activity & projects.";});
   $("api-url").value=location.origin;
   refresh();
   setInterval(()=>{if(state.connected&&!state.refreshing)refresh().catch(()=>{});},10000);
