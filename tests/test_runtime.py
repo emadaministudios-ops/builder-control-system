@@ -190,6 +190,24 @@ class RuntimeCompositionTests(unittest.TestCase):
                     self.assertEqual(runtime.planner.max_tokens, 321)
                     self.assertEqual(runtime.planner.provider_id, "ollama-planner")
 
+    def test_online_provider_overrides_stale_ollama_planner_setting(self):
+        configs = (
+            ProviderConfig("ollama", "http://127.0.0.1:11434/v1", "qwen3.5:4b"),
+            ProviderConfig("ollama-planner", "http://127.0.0.1:11434/v1", "qwen3.5:0.8b"),
+            ProviderConfig("cloud", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            values = {
+                "BCS_PLANNER_PROVIDER_ID": "ollama-planner",
+            }
+            with patch.dict(os.environ, values, clear=True):
+                with create_runtime(
+                    Path(folder) / "online-first.sqlite3",
+                    provider_configs=configs,
+                ) as runtime:
+                    self.assertEqual(runtime.providers.default_provider_id, "cloud")
+                    self.assertEqual(runtime.planner.provider_id, "cloud")
+
     def test_scheduler_concurrency_is_configurable_from_environment(self):
         with tempfile.TemporaryDirectory() as folder:
             with patch.dict(os.environ, {"BCS_MAX_CONCURRENCY": "1"}, clear=True):
@@ -224,7 +242,7 @@ class RuntimeCompositionTests(unittest.TestCase):
                 default_provider_id="ollama",
             ) as runtime:
                 self.assertEqual(runtime.providers.provider_ids(), ("cloud", "ollama"))
-                self.assertEqual(runtime.providers.default_provider_id, "ollama")
+                self.assertEqual(runtime.providers.default_provider_id, "cloud")
 
     def test_runtime_rejects_unconfigured_default_provider(self):
         with tempfile.TemporaryDirectory() as folder:
