@@ -92,15 +92,15 @@ $("chat-form").addEventListener("submit",async e=>{
  const btn=$("chat-submit"),result=$("chat-result");
  btn.disabled=true;btn.textContent="...";
  result.classList.remove("hidden");
- result.textContent="BCS is preparing a response...";
+ result.textContent="Builder Control System is preparing a response...";
  try{
   const data=await api("/v1/chat",{method:"POST",body:JSON.stringify({message})});
-  if(!data.reply)throw new Error("BCS returned an empty response.");
-  result.innerHTML='<div class="response-heading"><strong>BCS response</strong><span class="item-meta">'+esc(data.provider||"provider")+' · '+esc(data.model||"model")+'</span></div><div class="response-body"></div><div class="item-meta">Answered '+esc(date(data.answered_at))+'</div>';
+  if(!data.reply)throw new Error("Builder Control System returned an empty response.");
+  result.innerHTML='<div class="response-heading"><strong>Builder Control System response</strong></div><div class="response-body"></div><div class="item-meta">Answered '+esc(date(data.answered_at))+'</div>';
   result.querySelector(".response-body").textContent=data.reply;
   $("chat-message").value="";
  }catch(err){
-  result.textContent="BCS could not answer: "+err.message;
+  result.textContent="Builder Control System could not answer: "+err.message;
   notice(err.message,true);
  }finally{
   btn.disabled=false;btn.textContent="↑";
