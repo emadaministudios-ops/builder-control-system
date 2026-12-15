@@ -12,20 +12,19 @@ BCS is a local-first, AI-assisted build controller. It turns a user objective in
 6. **Executable QA** — trusted, allowlisted Docker profiles run against the exact integrated commit. Evidence and results are persisted.
 7. **Delivery** — the dashboard exposes task/job outcomes, integration history and downloadable artifacts.
 
-## Windows quick start
+## Get the source onto a new machine
 
-The supported development launcher for the current Windows setup is:
+BCS source code and project history are maintained in this GitHub repository. Clone it to any working folder; the old `E:\\Documents\\BCS-Launcher` path is specific to a previous Windows setup and is not required.
 
 ```powershell
-& "E:\Documents\BCS-Launcher\start.ps1"
+git clone https://github.com/emadaministudios-ops/builder-control-system.git
+cd builder-control-system
+python -m pip install -r requirements.txt
 ```
 
-Then open:
+For a basic local API session, follow [API setup](docs/operations/api-setup.md). The dashboard is served by the API at `http://127.0.0.1:8000/dashboard/` and the health endpoint is `http://127.0.0.1:8000/health`.
 
-- Dashboard: http://127.0.0.1:8000/dashboard/
-- Health: http://127.0.0.1:8000/health
-
-The launcher loads machine-local configuration, decrypts the Groq credential with Windows DPAPI, configures local Ollama, prepares the trusted Git workspace and starts the API. Do not copy the local token or encrypted credential into this repository.
+A working API process is not, by itself, a complete build runner. Autonomous builds also require an operator-configured model provider, trusted Git repository/worktree storage, and controller-owned executable QA profiles. See the [API setup](docs/operations/api-setup.md) and [component assessment](docs/architecture/component-assessment.md) for the current boundaries. Never commit bearer tokens, provider keys, local databases, or machine-specific configuration.
 
 ## Model configuration
 
