@@ -84,6 +84,29 @@ $("refresh-projects").addEventListener("click",()=>{if(state.view==="projects")r
 $("sidebar-toggle").addEventListener("click",()=>{$("app-shell").classList.toggle("sidebar-collapsed");});
 $("connection-shortcut").addEventListener("click",()=>{$("connection-panel").classList.remove("hidden");$("connection-panel").scrollIntoView({behavior:"smooth",block:"center"});});
 document.querySelectorAll("[data-view]").forEach(link=>link.addEventListener("click",e=>{e.preventDefault();setView(link.dataset.view);}));
+$("chat-form").addEventListener("submit",async e=>{
+ e.preventDefault();
+ if(!state.connected)return notice("Connect to the BCS API first.",true);
+ const message=$("chat-message").value.trim();
+ if(!message)return;
+ const btn=$("chat-submit"),result=$("chat-result");
+ btn.disabled=true;btn.textContent="...";
+ result.classList.remove("hidden");
+ result.textContent="BCS is preparing a response...";
+ try{
+  const data=await api("/v1/chat",{method:"POST",body:JSON.stringify({message})});
+  if(!data.reply)throw new Error("BCS returned an empty response.");
+  result.innerHTML='<div class="response-heading"><strong>BCS response</strong><span class="item-meta">'+esc(data.provider||"provider")+' · '+esc(data.model||"model")+'</span></div><div class="response-body"></div><div class="item-meta">Answered '+esc(date(data.answered_at))+'</div>';
+  result.querySelector(".response-body").textContent=data.reply;
+  $("chat-message").value="";
+ }catch(err){
+  result.textContent="BCS could not answer: "+err.message;
+  notice(err.message,true);
+ }finally{
+  btn.disabled=false;btn.textContent="↑";
+ }
+});
+$("chat-message").addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="Enter")$("chat-form").requestSubmit();});
 $("build-form").addEventListener("submit",async e=>{
  e.preventDefault();if(!state.connected)return notice("Connect to the BCS API first.",true);
  const btn=$("build-submit");btn.disabled=true;btn.textContent="Ã¢â‚¬Â¦";$("build-result").classList.remove("hidden");$("build-result").textContent="Submitting build request to BCSÃ¢â‚¬Â¦";

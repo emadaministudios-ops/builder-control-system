@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#101114">
   <title>BCS — Builder Control System</title>
-  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./style.css?v=20261216-chat-response">
 </head>
 <body>
   <div class="shell" id="app-shell">
@@ -58,6 +58,16 @@
           <h2>Describe the outcome.<br><span>BCS will take it from there.</span></h2>
           <p>Plan, build, review, test and prepare deliverables in one workspace.</p>
         </div>
+        <form id="chat-form" class="composer panel chat-composer">
+          <label class="sr-only" for="chat-message">Ask BCS a question</label>
+          <textarea id="chat-message" rows="2" maxlength="12000" placeholder="Ask BCS a question. Replies appear here…" required></textarea>
+          <div class="composer-bottom">
+            <div class="composer-hints"><span class="composer-dot"></span> Direct BCS response <span class="hint-divider">·</span> General questions and guidance</div>
+            <button class="send-button" type="submit" id="chat-submit" aria-label="Send question" title="Ask BCS">↑</button>
+          </div>
+        </form>
+        <div id="chat-result" class="result chat-result hidden" aria-live="polite" aria-atomic="true"></div>
+        <div class="build-divider"><span>OR START A BUILD</span></div>
         <form id="build-form" class="composer panel">
           <label class="sr-only" for="objective">Describe what BCS should build</label>
           <textarea id="objective" rows="4" maxlength="20000" placeholder="Describe what you want to build, fix or improve. Include what success should look like…" required></textarea>
@@ -103,6 +113,6 @@
       <footer><span>BCS · Built for bounded autonomy</span><span>Development only · Human approval required for promotion</span></footer>
     </main>
   </div>
-  <script src="./app.js" defer></script>
+  <script src="./app.js?v=20261216-chat-response" defer></script>
 </body>
 </html>
