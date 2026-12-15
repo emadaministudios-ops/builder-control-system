@@ -355,33 +355,14 @@ class ProviderRegistry:
 
 
 def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
-    """Load optional local/cloud provider definitions without reading API secrets."""
-    configs = []
-    ollama_model = os.environ.get("BCS_OLLAMA_MODEL")
-    if ollama_model:
-        configs.append(ProviderConfig(
-            provider_id="ollama",
-            base_url=os.environ.get(
-                "BCS_OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"
-            ),
-            model=ollama_model,
-            timeout_seconds=float(os.environ.get("BCS_OLLAMA_TIMEOUT_SECONDS", "300")),
-        ))
+    """Load online providers first and local Ollama providers last.
 
-    planner_model = os.environ.get("BCS_OLLAMA_PLANNER_MODEL")
-    if planner_model:
-        configs.append(ProviderConfig(
-            provider_id="ollama-planner",
-            base_url=os.environ.get(
-                "BCS_OLLAMA_PLANNER_BASE_URL",
-                os.environ.get("BCS_OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"),
-            ),
-            model=planner_model,
-            timeout_seconds=float(os.environ.get(
-                "BCS_OLLAMA_PLANNER_TIMEOUT_SECONDS",
-                os.environ.get("BCS_OLLAMA_TIMEOUT_SECONDS", "180"),
-            )),
-        ))
+    The first configured online provider is the default when no explicit
+    default is supplied. Ollama remains available as a final fallback.
+    Credentials are referenced by environment-variable name only.
+    """
+    online_configs = []
+    local_configs = []
 
     cloud_model = os.environ.get("BCS_CLOUD_MODEL")
     cloud_url = os.environ.get("BCS_CLOUD_BASE_URL")
@@ -390,14 +371,16 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
             raise ValueError(
                 "BCS_CLOUD_MODEL and BCS_CLOUD_BASE_URL must be configured together."
             )
-        configs.append(ProviderConfig(
+        online_configs.append(ProviderConfig(
             provider_id="cloud",
             base_url=cloud_url,
             model=cloud_model,
             api_key_env=os.environ.get("BCS_CLOUD_API_KEY_ENV", "OPENAI_API_KEY"),
         ))
-    # Optional independent providers are configured as a JSON array. Secrets
-    # remain in separately managed environment variables, never in this JSON.
+
+    # Independent online providers are tried after the configured cloud primary,
+    # in the order supplied. Secrets remain in separately managed environment
+    # variables and are never stored in this JSON configuration.
     backup_json = os.environ.get("BCS_BACKUP_PROVIDERS", "").strip()
     if backup_json:
         try:
@@ -418,15 +401,41 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
                 raise ValueError(
                     "Each backup provider requires provider_id, base_url, model, and api_key_env."
                 )
-            configs.append(ProviderConfig(
+            online_configs.append(ProviderConfig(
                 provider_id=provider_id,
                 base_url=base_url,
                 model=model,
                 api_key_env=api_key_env,
                 timeout_seconds=float(item.get("timeout_seconds", 30.0)),
             ))
-    return tuple(configs)
 
+    ollama_model = os.environ.get("BCS_OLLAMA_MODEL")
+    if ollama_model:
+        local_configs.append(ProviderConfig(
+            provider_id="ollama",
+            base_url=os.environ.get(
+                "BCS_OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"
+            ),
+            model=ollama_model,
+            timeout_seconds=float(os.environ.get("BCS_OLLAMA_TIMEOUT_SECONDS", "300")),
+        ))
+
+    planner_model = os.environ.get("BCS_OLLAMA_PLANNER_MODEL")
+    if planner_model:
+        local_configs.append(ProviderConfig(
+            provider_id="ollama-planner",
+            base_url=os.environ.get(
+                "BCS_OLLAMA_PLANNER_BASE_URL",
+                os.environ.get("BCS_OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"),
+            ),
+            model=planner_model,
+            timeout_seconds=float(os.environ.get(
+                "BCS_OLLAMA_PLANNER_TIMEOUT_SECONDS",
+                os.environ.get("BCS_OLLAMA_TIMEOUT_SECONDS", "180"),
+            )),
+        ))
+
+    return tuple(online_configs + local_configs)
 
 __all__ = [
     "ProviderError", "ProviderConfig", "ProviderResponse",
