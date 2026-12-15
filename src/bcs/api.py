@@ -880,6 +880,15 @@ def create_app(
             ),
         }
 
+    @app.get("/v1/providers/health")
+    def provider_health(principal: Principal = Depends(require_principal)):
+        """Return authenticated, secret-free model routing diagnostics."""
+        require_scope(principal, "tasks:read")
+        return {
+            "assistant": "BCS",
+            "providers": active_runtime.providers.health_snapshot(),
+        }
+
     @app.get("/v1/projects")
     def list_projects(principal: Principal = Depends(require_principal)):
         """List persistent generated projects without exposing server filesystem paths."""
