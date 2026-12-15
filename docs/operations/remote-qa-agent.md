@@ -1,6 +1,6 @@
 # Remote executable QA agent
 
-BCS can keep its API/control plane on Railway while executing integration QA on a trusted Windows host with Docker Desktop. The agent is **pull-only**: it makes outbound HTTPS requests to BCS, exposes no listener, and does not publish the Docker daemon.
+BCS can keep its API/control plane on Railway while executing integration QA on either a trusted Windows host with Docker Desktop or an ephemeral GitHub-hosted Actions runner. The agent is **pull-only**: it makes outbound HTTPS requests to BCS, exposes no listener, and does not publish the Docker daemon.
 
 ## Security model
 
@@ -44,6 +44,20 @@ Configure these only after creating a dedicated worker token and storing its SHA
 
 
 The selected Docker image must exist on the local agent host. The same image name is allowlisted by the API and configured locally; Railway does not need a Docker daemon.
+
+## GitHub-hosted runner (no always-on PC required)
+
+The repository includes `.github/workflows/remote-qa-agent.yml`. It runs on GitHub-hosted Ubuntu runners every five minutes and can also be started manually from the Actions tab. Each run builds the pinned QA image from `Dockerfile.qa`, polls BCS once, and exits. This avoids keeping a Windows PC online; a queued QA job may wait until the next scheduled run.
+
+To enable it:
+
+1. Create a dedicated worker bearer token locally. Do not paste it into chat or commit it.
+2. Add its SHA-256 digest to Railway's `BCS_API_TOKEN_HASHES_EXTRA` as a worker principal with only `qa:agent` and `tasks:read` scopes. Keep the existing human token configuration intact.
+3. Set the Railway QA variables and trusted profiles listed above, including `BCS_QA_REMOTE_AGENT_ENABLED=true`.
+4. In the GitHub repository, add an Actions repository secret named `BCS_REMOTE_QA_AGENT_TOKEN` containing the same plaintext worker token. GitHub Actions injects it only into the runner process; the workflow writes it to a temporary file with owner-only permissions and removes the file when the step exits.
+5. Run **BCS remote executable QA** manually once from GitHub Actions. A successful workflow run proves the agent connected and polled; it proves a test passed only when the BCS integration QA record contains executed, passing checks.
+
+If the repository secret is absent, the workflow safely exits without attempting authentication. The workflow targets the Railway development API only. It does not deploy BCS or promote generated projects.
 
 ## Agent environment
 
