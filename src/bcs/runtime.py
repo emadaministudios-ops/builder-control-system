@@ -1363,9 +1363,9 @@ def create_runtime(
         if (
             not local_primary_allowed
             and online_provider_ids
-            and configured_default is not None
             and (
-                configured_default == "ollama"
+                configured_default is None
+                or configured_default == "ollama"
                 or configured_default.startswith("ollama-")
             )
         ):
