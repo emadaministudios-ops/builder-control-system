@@ -315,6 +315,12 @@ class ModelWorker:
         ]
         proposal = None
         last_error = None
+        capability = (
+            "coding" if self.role in {
+                "frontend-developer", "backend-developer",
+                "integration-engineer", "builder",
+            } else "general"
+        )
         try:
             for response_attempt in range(2):
                 response = self.providers.complete(
@@ -323,6 +329,7 @@ class ModelWorker:
                     temperature=0.1,
                     max_tokens=self.max_tokens,
                     json_mode=True,
+                    capability=capability,
                 )
                 try:
                     proposal = self._parse_response(response.content)
@@ -398,6 +405,7 @@ class ModelWorker:
                     temperature=0.1,
                     max_tokens=self.max_tokens,
                     json_mode=True,
+                    capability=capability,
                 )
                 proposal = self._parse_response(response.content)
             except UnsafeEditPathError as exc:

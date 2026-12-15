@@ -1053,6 +1053,7 @@ def create_app(
         try:
             answer = active_runtime.providers.complete(
                 messages, temperature=0.2, max_tokens=700,
+                capability="general",
             )
         except ProviderError as exc:
             # Provider identities and sanitized failure reasons belong in server

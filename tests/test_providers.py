@@ -300,6 +300,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         planner = next(item for item in configs if item.provider_id == "ollama-planner")
         self.assertEqual(planner.model, "qwen3.5:0.8b")
         self.assertEqual(planner.timeout_seconds, 180.0)
+        self.assertEqual(planner.capabilities, ("planning",))
         cloud = next(item for item in configs if item.provider_id == "cloud")
         self.assertEqual(cloud.api_key_env, "MY_MODEL_KEY")
         self.assertEqual(cloud.timeout_seconds, 22.0)
@@ -389,6 +390,44 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         self.assertEqual(health["cloud"]["state"], "cooldown")
         self.assertIn("HTTP 401", health["cloud"]["last_error"])
         self.assertEqual(health["groq"]["state"], "available")
+
+    def test_planner_only_model_is_excluded_from_general_routing(self):
+        class FakeProvider:
+            def __init__(self, config, result):
+                self.config = config
+                self.result = result
+            def complete(self, messages, **kwargs):
+                return self.result
+
+        registry = ProviderRegistry(default_provider_id="cloud")
+        cloud_config = ProviderConfig("cloud", "https://api.openai.com/v1", "cloud-model")
+        planner_config = ProviderConfig(
+            "ollama-planner", "http://localhost:11434/v1", "small-planner",
+            capabilities=("planning",),
+        )
+        registry.register(cloud_config)
+        registry.register(planner_config)
+        registry._providers["cloud"] = FakeProvider(
+            cloud_config, ProviderResponse("cloud", "cloud-model", "General")
+        )
+        registry._providers["ollama-planner"] = FakeProvider(
+            planner_config, ProviderResponse("ollama-planner", "small-planner", "Plan")
+        )
+        registry._latency_ewma.update({"cloud": 0.4, "ollama-planner": 0.001})
+
+        general = registry.complete([{"role": "user", "content": "Chat."}])
+        planning = registry.complete(
+            [{"role": "user", "content": "Plan."}], capability="planning"
+        )
+        self.assertEqual(general.provider_id, "cloud")
+        self.assertEqual(planning.provider_id, "ollama-planner")
+
+        with self.assertRaises(ProviderError):
+            registry.complete(
+                [{"role": "user", "content": "Chat."}],
+                provider_id="ollama-planner",
+                capability="general",
+            )
 
     def test_registry_fails_over_to_independent_backup_provider(self):
         class FakeProvider:

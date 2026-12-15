@@ -31,7 +31,8 @@ The launcher loads machine-local configuration, prepares the trusted Git workspa
 
 BCS supports multiple OpenAI-compatible cloud providers and local Ollama models. Unpinned requests are routed adaptively:
 
-- BCS samples configured providers, measures successful response latency and prefers the fastest measured healthy provider.
+- BCS filters providers by task capability (general chat, coding or planning), samples suitable configured providers, measures successful response latency and prefers the fastest measured healthy provider.
+- The lightweight `ollama-planner` model is planning-only; it cannot be selected for general chat or coding work.
 - Failed providers enter a cooldown based on the failure type, avoiding repeated waits on invalid credentials, billing errors, rate limits, missing models or unreachable endpoints.
 - Online providers are tried before local Ollama fallbacks during initial discovery.
 - Set `BCS_PLANNER_PROVIDER_ID` only when deliberately pinning the planner. The supported local launcher leaves it unset so planning can use adaptive routing.

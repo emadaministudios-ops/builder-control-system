@@ -28,6 +28,7 @@ class ProviderConfig:
     api_key_env: str | None = None
     timeout_seconds: float = 30.0
     max_response_bytes: int = 1_000_000
+    capabilities: tuple[str, ...] = ("general", "coding", "planning")
 
     def __post_init__(self) -> None:
         if not self.provider_id.strip() or not self.model.strip():
@@ -52,6 +53,20 @@ class ProviderConfig:
             raise ValueError("Response byte limit must be an integer of at least 1024.")
         if self.api_key_env is not None and not self.api_key_env.strip():
             raise ValueError("API key environment variable name cannot be blank.")
+        allowed_capabilities = {"general", "coding", "planning"}
+        if not isinstance(self.capabilities, (tuple, list)):
+            raise ValueError("Provider capabilities must be a list or tuple.")
+        normalized_capabilities = tuple(self.capabilities)
+        if (
+            not normalized_capabilities
+            or any(
+                not isinstance(item, str) or item not in allowed_capabilities
+                for item in normalized_capabilities
+            )
+            or len(set(normalized_capabilities)) != len(normalized_capabilities)
+        ):
+            raise ValueError("Provider capabilities must be unique supported capability names.")
+        object.__setattr__(self, "capabilities", normalized_capabilities)
 
 
 @dataclass(frozen=True)
@@ -334,8 +349,10 @@ class ProviderRegistry:
             rows = []
             for provider_id in self._providers:
                 until = self._cooldown_until.get(provider_id, 0.0)
+                config = getattr(self._providers[provider_id], "config", None)
                 rows.append({
                     "provider_id": provider_id,
+                    "capabilities": list(config.capabilities) if config is not None else ["general", "coding", "planning"],
                     "state": "cooldown" if until > now else "available",
                     "average_latency_ms": round(self._latency_ewma[provider_id] * 1000)
                     if provider_id in self._latency_ewma else None,
@@ -360,12 +377,31 @@ class ProviderRegistry:
             return max(base, 20.0)
         return base
 
-    def _candidate_order(self, preferred: str | None) -> list[str]:
+    def _candidate_order(
+        self, preferred: str | None, capability: str,
+    ) -> list[str]:
         now = time.monotonic()
         with self._lock:
+            if capability not in {"general", "coding", "planning"}:
+                raise ValueError("Unsupported model routing capability.")
             candidates = list(self._providers)
             if preferred is not None and preferred not in self._providers:
                 raise ProviderError("Requested model provider is not registered.")
+            candidates = [
+                item for item in candidates
+                if capability in getattr(
+                    getattr(self._providers[item], "config", None),
+                    "capabilities", ("general", "coding", "planning"),
+                )
+            ]
+            if not candidates:
+                raise ProviderError(
+                    f"No configured model provider supports the {capability} capability."
+                )
+            if preferred is not None and preferred not in candidates:
+                raise ProviderError(
+                    f"Requested model provider does not support the {capability} capability."
+                )
             # A provider still cooling down is not repeatedly called while a
             # healthy alternative exists. If all are cooling down, probe the
             # one whose cooldown expires first rather than dead-ending routing.
@@ -403,7 +439,8 @@ class ProviderRegistry:
 
     def complete(self, messages, *, provider_id: str | None = None,
                  temperature: float = 0.2, max_tokens: int = 1024,
-                 json_mode: bool = False) -> ProviderResponse:
+                 json_mode: bool = False,
+                 capability: str = "general") -> ProviderResponse:
         """Route to the fastest known healthy provider and fail over automatically.
 
         An unmeasured provider is sampled before reusing a measured provider.
@@ -412,7 +449,7 @@ class ProviderRegistry:
         """
         if not self._providers:
             raise ProviderError("No model provider has been configured.")
-        order = self._candidate_order(provider_id)
+        order = self._candidate_order(provider_id, capability)
         failures = []
         for candidate in order:
             provider = self._providers[candidate]
@@ -486,6 +523,7 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
                 "BCS_OLLAMA_PLANNER_TIMEOUT_SECONDS",
                 os.environ.get("BCS_OLLAMA_TIMEOUT_SECONDS", "180"),
             )),
+            capabilities=("planning",),
         ))
 
     cloud_model = os.environ.get("BCS_CLOUD_MODEL")
@@ -519,6 +557,7 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
             base_url = item.get("base_url")
             model = item.get("model")
             api_key_env = item.get("api_key_env")
+            capabilities = item.get("capabilities", ("general", "coding", "planning"))
             if not all(isinstance(value, str) and value.strip()
                        for value in (provider_id, base_url, model, api_key_env)):
                 raise ValueError(
@@ -530,6 +569,7 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
                 model=model,
                 api_key_env=api_key_env,
                 timeout_seconds=float(item.get("timeout_seconds", 30.0)),
+                capabilities=tuple(capabilities) if isinstance(capabilities, (list, tuple)) else (),
             ))
     # Prefer independent online providers before local Ollama fallbacks. This
     # keeps cloud capacity available when one online provider is rate-limited,
