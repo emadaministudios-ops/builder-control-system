@@ -43,7 +43,7 @@ Configure these only after creating a dedicated worker token and storing its SHA
 ```
 
 
-The selected Docker image must exist on the local agent host. The same image name is allowlisted by the API and configured locally; Railway does not need a Docker daemon.
+For the Windows-host option, the selected Docker image must exist on that host. The GitHub-hosted workflow builds the same pinned image on each ephemeral runner; Railway does not need a Docker daemon.
 
 ## GitHub-hosted runner (no always-on PC required)
 
