@@ -1,0 +1,47 @@
+name: BCS remote executable QA
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bcs-remote-executable-qa
+  cancel-in-progress: false
+
+jobs:
+  poll-and-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out BCS
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build isolated QA image and process one queued job
+        env:
+          BCS_REMOTE_QA_AGENT_TOKEN: ${{ secrets.BCS_REMOTE_QA_AGENT_TOKEN }}
+          BCS_REMOTE_QA_API_BASE_URL: https://bcs-api-development.up.railway.app
+          BCS_REMOTE_QA_DOCKER_IMAGE: bcs-qa-python:3.14
+          BCS_REMOTE_QA_ALLOWED_EXECUTABLES: python
+        run: |
+          set -euo pipefail
+          if [[ -z "${BCS_REMOTE_QA_AGENT_TOKEN}" ]]; then
+            echo "::notice::Remote QA is idle because the BCS_REMOTE_QA_AGENT_TOKEN repository secret is not configured."
+            exit 0
+          fi
+
+          docker build -f Dockerfile.qa -t "${BCS_REMOTE_QA_DOCKER_IMAGE}" .
+          token_file="${RUNNER_TEMP}/bcs-remote-qa-token"
+          trap 'rm -f "${token_file}"' EXIT
+          umask 077
+          printf '%s' "${BCS_REMOTE_QA_AGENT_TOKEN}" > "${token_file}"
+          export BCS_REMOTE_QA_AGENT_TOKEN_FILE="${token_file}"
+          python scripts/bcs_remote_qa_agent.py --once
