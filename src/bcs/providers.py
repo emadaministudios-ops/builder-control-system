@@ -425,7 +425,18 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
                 api_key_env=api_key_env,
                 timeout_seconds=float(item.get("timeout_seconds", 30.0)),
             ))
-    return tuple(configs)
+    # Prefer independent online providers before local Ollama fallbacks. This
+    # keeps cloud capacity available when one online provider is rate-limited,
+    # and only uses local inference after all configured online providers fail.
+    online = [
+        item for item in configs
+        if item.provider_id != "ollama" and not item.provider_id.startswith("ollama-")
+    ]
+    local = [
+        item for item in configs
+        if item.provider_id == "ollama" or item.provider_id.startswith("ollama-")
+    ]
+    return tuple((*online, *local))
 
 
 __all__ = [

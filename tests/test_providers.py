@@ -307,6 +307,27 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 provider_configs_from_environment()
 
+    def test_online_providers_are_ordered_before_local_ollama_fallbacks(self):
+        backups = [{
+            "provider_id": "groq",
+            "base_url": "https://api.groq.com/openai/v1",
+            "model": "openai/gpt-oss-120b",
+            "api_key_env": "GROQ_API_KEY",
+        }]
+        values = {
+            "BCS_OLLAMA_MODEL": "qwen3.5:4b",
+            "BCS_OLLAMA_PLANNER_MODEL": "qwen3.5:0.8b",
+            "BCS_CLOUD_MODEL": "gpt-6.2-sol",
+            "BCS_CLOUD_BASE_URL": "https://api.openai.com/v1",
+            "BCS_BACKUP_PROVIDERS": json.dumps(backups),
+        }
+        with patch.dict(os.environ, values, clear=True):
+            configs = provider_configs_from_environment()
+        self.assertEqual(
+            [item.provider_id for item in configs],
+            ["cloud", "groq", "ollama", "ollama-planner"],
+        )
+
     def test_registry_fails_over_to_independent_backup_provider(self):
         class FakeProvider:
             def __init__(self, result=None, error=None):
