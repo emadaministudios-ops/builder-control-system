@@ -733,11 +733,11 @@ class BCSAPITests(unittest.TestCase):
         self.assertEqual(status_response.json()["job"]["state"], "completed")
         persisted_job = self.runtime.store.get_execution_job(job_id)
         self.assertGreaterEqual(len(persisted_job["task_ids"]), 1)
-        self.assertTrue(any(
-            self.runtime.orchestrator.get_task(task_id).task.objective
-            == "Build the requested module."
-            for task_id in persisted_job["task_ids"]
-        ))
+        self.assertEqual(len(persisted_job["task_ids"]), 1)
+        direct_task = self.runtime.orchestrator.get_task(persisted_job["task_ids"][0]).task
+        self.assertEqual(direct_task.objective, "Build a simple module.")
+        self.assertEqual(direct_task.role, "builder")
+        self.assertIn("BCS_EXECUTION_MODE=DIRECT", direct_task.request_context)
 
 
     def test_human_can_enqueue_server_profiled_integration_qa(self):

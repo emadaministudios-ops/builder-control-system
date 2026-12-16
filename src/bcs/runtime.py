@@ -26,7 +26,7 @@ from .workspace import Workspace
 from .workspace_leases import WorkspaceLeaseManager
 from .workspace_gateway import WorkspaceToolGateway
 from .scheduler import TaskScheduler
-from .planner import TaskPlanner
+from .planner import TaskPlanner, PlanStep, TaskPlan
 from .orchestrator import Orchestrator, WorkerTask, WorkerResult, WorkerResultStatus, DispatchOutcome, TaskState
 from .git_integration import GitIntegrationCoordinator
 from .providers import ProviderConfig, ProviderRegistry, provider_configs_from_environment
@@ -58,6 +58,29 @@ class BCSRuntime:
     planner: TaskPlanner
     workspace_leases: WorkspaceLeaseManager = field(default_factory=WorkspaceLeaseManager)
 
+    @staticmethod
+    def should_delegate(objective: str, acceptance_criteria=()) -> bool:
+        """Delegate only when a request has meaningful coordination or risk."""
+        text = str(objective or "").casefold()
+        criteria = tuple(acceptance_criteria or ())
+        signals = (
+            "full-stack", "full stack", "end-to-end", "across the repo",
+            "build an api", "implement an api", "design an api",
+            "multiple services", "multiple applications", "multiple modules",
+            "frontend and backend", "backend and frontend", "api and ui",
+            "database migration", "migrate the database", "authentication",
+            "payment integration", "integrate with", "integration with",
+            "refactor the", "system architecture", "design the architecture",
+            "production deployment", "deploy to production", "security audit",
+            "multi-agent", "parallel agents", "several projects",
+        )
+        if len(criteria) > 4 or len(text) > 1200:
+            return True
+        if any(signal in text for signal in signals):
+            return True
+        action_verbs = ("build", "create", "implement", "migrate", "integrate", "deploy", "refactor", "design", "audit")
+        return sum(1 for verb in action_verbs if verb in text) >= 3
+
     def plan_and_create_tasks(
         self,
         objective: str,
@@ -65,14 +88,26 @@ class BCSRuntime:
         *,
         provider_id: str | None = None,
     ):
-        """Ask BRAIN for a dependency-aware plan and persist its specialist tasks."""
+        """Plan only when coordination adds value; otherwise send one focused builder task."""
         planner = self.planner if provider_id is None else TaskPlanner(
             providers=self.providers,
             provider_id=provider_id,
             max_steps=self.planner.max_steps,
             max_tokens=self.planner.max_tokens,
         )
-        plan = planner.plan(objective, acceptance_criteria)
+        direct = not self.should_delegate(objective, acceptance_criteria)
+        if direct:
+            criteria = tuple(acceptance_criteria) or (
+                "Produce the requested deliverable in the format explicitly requested.",
+                "Keep the work limited to the user's stated scope.",
+                "Report validation performed and any remaining limitations honestly.",
+            )
+            step = PlanStep(step_id="implement-request", role="builder", objective=objective.strip(),
+                            acceptance_criteria=criteria, depends_on=())
+            plan = TaskPlan(objective=objective.strip(), acceptance_criteria=tuple(acceptance_criteria),
+                            steps=(step,), execution_order=(step.step_id,))
+        else:
+            plan = planner.plan(objective, acceptance_criteria)
         plan_id = "plan_" + uuid4().hex
         task_ids = {step.step_id: f"{plan_id}_{step.step_id}" for step in plan.steps}
         records = {}
@@ -86,7 +121,8 @@ class BCSRuntime:
                 role=step.role,
                 dependency_ids=tuple(task_ids[item] for item in step.depends_on),
                 request_context=(
-                    "Original user request:\n" + objective.strip()
+                    ("BCS_EXECUTION_MODE=DIRECT\n" if direct else "")
+                    + "Original user request:\n" + objective.strip()
                     + ("\nOriginal user acceptance criteria:\n- " + "\n- ".join(
                         str(item) for item in acceptance_criteria
                     ) if acceptance_criteria else "")
@@ -141,6 +177,11 @@ class BCSRuntime:
         consultation_ids: dict[str, str] = {}
 
         def consultation_provider(task: WorkerTask) -> str:
+            # Direct tasks already have a deliberate single-worker route; avoid
+            # an extra model call to decide whether to consult a specialist.
+            if "BCS_EXECUTION_MODE=DIRECT" in task.request_context:
+                consultation_cache[task.task_id] = ""
+                return ""
             # Requirements analysis is a routine, non-implementation stage. It
             # already receives the complete request context and does not need an
             # additional model-to-model routing call before it can proceed.
