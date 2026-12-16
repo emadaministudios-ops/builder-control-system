@@ -264,6 +264,7 @@ class ModelWorkerTests(unittest.TestCase):
         self.assertEqual(len(providers.calls), 2)
         self.assertIn("failed validation", providers.calls[1][0][-1]["content"])
         self.assertTrue(providers.calls[1][1]["json_mode"])
+        self.assertEqual(providers.calls[1][1]["exclude_provider_ids"], ("fake",))
 
     def test_model_cannot_propose_traversal_absolute_or_git_metadata_paths(self):
         unsafe_paths = (

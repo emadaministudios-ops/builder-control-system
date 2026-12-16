@@ -331,6 +331,36 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
             ["cloud", "groq", "ollama", "ollama-planner"],
         )
 
+    def test_registry_can_exclude_a_provider_after_invalid_structured_output(self):
+        class FakeProvider:
+            def __init__(self, config, result):
+                self.config = config
+                self.result = result
+                self.calls = 0
+            def complete(self, messages, **kwargs):
+                self.calls += 1
+                return self.result
+
+        registry = ProviderRegistry(default_provider_id="cloud")
+        cloud_config = ProviderConfig("cloud", "https://api.openai.com/v1", "cloud-model")
+        backup_config = ProviderConfig("backup", "https://backup.example.com/v1", "backup-model")
+        registry.register(cloud_config)
+        registry.register(backup_config)
+        cloud = FakeProvider(cloud_config, ProviderResponse("cloud", "cloud-model", "not-json"))
+        backup = FakeProvider(backup_config, ProviderResponse("backup", "backup-model", '{"ok":true}'))
+        registry._providers["cloud"] = cloud
+        registry._providers["backup"] = backup
+
+        first = registry.complete([{"role": "user", "content": "Return JSON."}], json_mode=True)
+        second = registry.complete(
+            [{"role": "user", "content": "Return corrected JSON."}],
+            json_mode=True, exclude_provider_ids=(first.provider_id,),
+        )
+        self.assertEqual(first.provider_id, "cloud")
+        self.assertEqual(second.provider_id, "backup")
+        self.assertEqual(cloud.calls, 1)
+        self.assertEqual(backup.calls, 1)
+
     def test_registry_prefers_known_fast_provider_before_unmeasured_fallbacks(self):
         class FakeProvider:
             def __init__(self, config, result):

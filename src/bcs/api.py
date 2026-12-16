@@ -131,7 +131,9 @@ class ChatInput(BaseModel):
 
 class IntegrationQAInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    profile_id: str = Field(min_length=1, max_length=80)
+    # Optional for older clients. The API selects trusted profiles from the
+    # integrated files when omitted; clients never need to know internal IDs.
+    profile_id: str | None = Field(default=None, min_length=1, max_length=80)
 
 
 class RemoteQAResultCheck(BaseModel):
@@ -699,15 +701,28 @@ def create_app(
             if job.get("job_type") != "integration_qa":
                 raise ValueError("Unsupported background workflow type.")
             integration_id = job["metadata"].get("integration_id")
-            profile_id = job["metadata"].get("profile_id")
+            profile_ids = job["metadata"].get("profile_ids")
+            if profile_ids is None:
+                legacy_profile_id = job["metadata"].get("profile_id")
+                profile_ids = [legacy_profile_id] if legacy_profile_id else []
             profiles = _qa_profiles_from_environment()
-            profile = profiles.get(profile_id)
+            selected_profiles = (
+                [profiles.get(item) for item in profile_ids]
+                if isinstance(profile_ids, list) and profile_ids
+                and all(isinstance(item, str) for item in profile_ids)
+                else []
+            )
+            profile_checks = tuple(
+                check for selected in selected_profiles if selected for check in selected
+            )
             image = os.environ.get("BCS_QA_DOCKER_IMAGE", "").strip()
             allowed_images = frozenset(
                 item.strip() for item in os.environ.get("BCS_QA_ALLOWED_IMAGES", "").split(",")
                 if item.strip()
             )
-            if not integration_id or not profile or not image or image not in allowed_images:
+            if (not integration_id or not selected_profiles
+                or any(selected is None for selected in selected_profiles)
+                or not profile_checks or not image or image not in allowed_images):
                 raise RuntimeError("The queued QA job no longer has a valid trusted configuration.")
             integration = next(
                 (item for item in active_runtime.integration_history()
@@ -720,7 +735,7 @@ def create_app(
                 QACheckSpec(
                     check_id=item["check_id"], name=item["name"],
                     request_id="qa-request-" + uuid4().hex, argv=item["argv"],
-                ) for item in profile
+                ) for item in profile_checks
             )
             try:
                 mode = OperatingMode(os.environ.get(
@@ -1414,12 +1429,6 @@ def create_app(
         manager = app.state.bcs_git_manager
         if manager is None:
             raise HTTPException(status_code=503, detail="Trusted Git worktrees are not configured.")
-        profile = app.state.bcs_qa_profiles.get(payload.profile_id)
-        if profile is None:
-            raise HTTPException(status_code=404, detail="QA profile not found or not configured.")
-        if (not app.state.bcs_qa_docker_image
-            or app.state.bcs_qa_docker_image not in app.state.bcs_qa_allowed_images):
-            raise HTTPException(status_code=503, detail="An allowlisted BCS QA Docker image is not configured.")
         integration = next(
             (item for item in active_runtime.integration_history()
              if item["integration_id"] == integration_id), None
@@ -1428,12 +1437,47 @@ def create_app(
             raise HTTPException(status_code=404, detail="Integration not found.")
         if integration["status"] != "awaiting_qa":
             raise HTTPException(status_code=409, detail="Integration is not awaiting QA.")
+        configured_profiles = app.state.bcs_qa_profiles
+        if payload.profile_id:
+            profile_ids = [payload.profile_id]
+        else:
+            matching_tasks = [
+                record for record in active_runtime.orchestrator.snapshot().tasks
+                if record.task.workspace_group_id in set(integration["included_groups"])
+            ]
+            changed_files = [
+                path for record in matching_tasks
+                if record.result is not None
+                for path in record.result.changed_files
+            ]
+            profile_ids = []
+            if any(str(path).lower().endswith(".py") for path in changed_files):
+                if "python-unit-tests" in configured_profiles:
+                    profile_ids.append("python-unit-tests")
+            if any(str(path).lower().endswith(".docx") for path in changed_files):
+                if "docx-integrity" in configured_profiles:
+                    profile_ids.append("docx-integrity")
+            # A single operator-defined profile is unambiguous and can safely
+            # serve as the configured default for an integration.
+            if not profile_ids and len(configured_profiles) == 1:
+                profile_ids = [next(iter(configured_profiles))]
+        if not profile_ids or any(item not in configured_profiles for item in profile_ids):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "BCS could not find a configured QA profile matching this integration's files. "
+                    "Configure a trusted profile for the generated file type before running QA."
+                ),
+            )
+        if (not app.state.bcs_qa_docker_image
+            or app.state.bcs_qa_docker_image not in app.state.bcs_qa_allowed_images):
+            raise HTTPException(status_code=503, detail="Executable QA is not fully configured on the BCS server.")
         try:
             job = active_job_service.enqueue_workflow(
                 "integration_qa", (integration_id,), principal.actor_id,
                 metadata={
                     "integration_id": integration_id,
-                    "profile_id": payload.profile_id,
+                    "profile_ids": profile_ids,
                     "commit_sha": integration["commit_sha"],
                 },
             )

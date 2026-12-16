@@ -314,6 +314,7 @@ class TaskPlanner:
                 max_tokens=self.max_tokens,
                 json_mode=True,
                 capability="planning",
+                exclude_provider_ids=(response.provider_id,) if response.provider_id else (),
             )
             try:
                 return self._validate(correction.content, objective.strip(), criteria)

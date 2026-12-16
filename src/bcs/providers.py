@@ -446,7 +446,8 @@ class ProviderRegistry:
     def complete(self, messages, *, provider_id: str | None = None,
                  temperature: float = 0.2, max_tokens: int = 1024,
                  json_mode: bool = False,
-                 capability: str = "general") -> ProviderResponse:
+                 capability: str = "general",
+                 exclude_provider_ids: tuple[str, ...] | list[str] = ()) -> ProviderResponse:
         """Route to the fastest known healthy provider and fail over automatically.
 
         Known healthy providers are ordered by measured latency; unmeasured
@@ -456,7 +457,19 @@ class ProviderRegistry:
         """
         if not self._providers:
             raise ProviderError("No model provider has been configured.")
-        order = self._candidate_order(provider_id, capability)
+        if (
+            isinstance(exclude_provider_ids, (str, bytes))
+            or not isinstance(exclude_provider_ids, (tuple, list))
+            or any(not isinstance(item, str) or not item.strip() for item in exclude_provider_ids)
+        ):
+            raise ValueError("Excluded model provider IDs must be a list of non-empty strings.")
+        excluded = set(exclude_provider_ids)
+        order = [
+            candidate for candidate in self._candidate_order(provider_id, capability)
+            if candidate not in excluded
+        ]
+        if not order:
+            raise ProviderError("No alternative configured model provider remains for this retry.")
         failures = []
         for candidate in order:
             provider = self._providers[candidate]
