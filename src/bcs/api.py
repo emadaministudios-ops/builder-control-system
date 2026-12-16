@@ -899,13 +899,27 @@ def create_app(
             raise HTTPException(status_code=503, detail="Persistent project workspaces are not configured.")
         projects = []
         for record in manager.list_workspaces():
-            changed = manager.changed_files(record.workspace_group_id)
+            # Include committed branch changes as well as any uncommitted edits.
+            committed = manager._run(
+                ["diff", "--name-only", f"{record.base_ref}...{record.branch}"],
+                cwd=record.path,
+            ).stdout.splitlines()
+            changed = tuple(sorted(set(manager.changed_files(record.workspace_group_id)) | {
+                item.strip() for item in committed if item.strip()
+            }))
+            latest_commit = manager._run(
+                ["log", "-1", "--format=%cI", record.branch],
+                cwd=record.path,
+            ).stdout.strip()
             projects.append({
                 "project_id": record.workspace_group_id,
                 "branch": record.branch,
                 "base_ref": record.base_ref,
                 "status": "modified" if changed else "clean",
                 "changed_files": list(changed),
+                "updated_at": latest_commit or datetime.fromtimestamp(
+                    record.path.stat().st_mtime, timezone.utc
+                ).isoformat(),
             })
         return {"projects": projects}
 
