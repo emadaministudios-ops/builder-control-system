@@ -786,8 +786,56 @@ class BCSAPITests(unittest.TestCase):
                 self.assertEqual(response.json()["status_url"], "/v1/execution-jobs/job-qa-test")
         self.assertEqual(jobs.submitted[0], "integration_qa")
         self.assertEqual(jobs.submitted[1], ("integration-a",))
-        self.assertEqual(jobs.submitted[3]["profile_id"], "python-unit")
+        self.assertEqual(jobs.submitted[3]["profile_ids"], ["python-unit"])
         self.assertEqual(jobs.submitted[3]["commit_sha"], "a" * 40)
+
+    def test_human_can_enqueue_integration_qa_without_knowing_profile_ids(self):
+        env = {
+            "BCS_QA_PROFILES_JSON": (
+                '{"python-unit-tests":[{"check_id":"unit","name":"Python unit tests",'
+                '"argv":["python","-m","unittest","discover","-s","tests"]}]}'
+            ),
+            "BCS_QA_ALLOWED_EXECUTABLES": "python",
+            "BCS_QA_DOCKER_IMAGE": "bcs-qa:stable",
+            "BCS_QA_ALLOWED_IMAGES": "bcs-qa:stable",
+        }
+        class FakeJobs:
+            def __init__(self):
+                self.submitted = None
+            def start(self):
+                pass
+            def stop(self, timeout=5):
+                return True
+            def enqueue_workflow(self, job_type, task_ids, requested_by, *, metadata=None):
+                self.submitted = (job_type, tuple(task_ids), requested_by, metadata)
+                return {"job_id": "job-auto-qa", "state": "queued", "job_type": job_type, "metadata": metadata}
+        jobs = FakeJobs()
+        with patch.dict("os.environ", env, clear=False):
+            app = create_app(
+                runtime=self.runtime, authenticator=self.client.app.state.bcs_authenticator,
+                git_manager=object(), execution_job_service=jobs,
+            )
+        integration = {
+            "integration_id": "integration-auto", "status": "awaiting_qa",
+            "commit_sha": "d" * 40, "included_groups": ["group-auto"],
+        }
+        task_record = SimpleNamespace(
+            task=SimpleNamespace(workspace_group_id="group-auto"),
+            result=SimpleNamespace(changed_files=("src/main.py",)),
+        )
+        with patch.object(self.runtime, "integration_history", return_value=[integration]):
+            with patch.object(
+                self.runtime.orchestrator, "snapshot",
+                return_value=SimpleNamespace(tasks=(task_record,)),
+            ):
+                with TestClient(app) as client:
+                    response = client.post(
+                        "/v1/integrations/integration-auto/qa",
+                        headers={"Authorization": f"Bearer {self.human_token}"},
+                        json={},
+                    )
+                    self.assertEqual(response.status_code, 202)
+        self.assertEqual(jobs.submitted[3]["profile_ids"], ["python-unit-tests"])
 
     def test_worker_cannot_start_integration_qa_even_with_scope(self):
         with patch.dict("os.environ", {
