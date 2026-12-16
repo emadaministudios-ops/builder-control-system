@@ -331,6 +331,38 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
             ["cloud", "groq", "ollama", "ollama-planner"],
         )
 
+    def test_registry_prefers_known_fast_provider_before_unmeasured_fallbacks(self):
+        class FakeProvider:
+            def __init__(self, config, result):
+                self.config = config
+                self.result = result
+                self.calls = 0
+            def complete(self, messages, **kwargs):
+                self.calls += 1
+                return self.result
+
+        registry = ProviderRegistry(default_provider_id="cloud")
+        cloud_config = ProviderConfig("cloud", "https://api.openai.com/v1", "cloud-model")
+        ollama_config = ProviderConfig(
+            "ollama", "http://127.0.0.1:11434/v1", "qwen3.5:4b"
+        )
+        registry.register(cloud_config)
+        registry.register(ollama_config)
+        cloud = FakeProvider(
+            cloud_config, ProviderResponse("cloud", "cloud-model", "Fast response")
+        )
+        ollama = FakeProvider(
+            ollama_config, ProviderResponse("ollama", "qwen3.5:4b", "Fallback response")
+        )
+        registry._providers["cloud"] = cloud
+        registry._providers["ollama"] = ollama
+        registry._latency_ewma["cloud"] = 0.05
+
+        result = registry.complete([{"role": "user", "content": "Answer."}])
+        self.assertEqual(result.provider_id, "cloud")
+        self.assertEqual(cloud.calls, 1)
+        self.assertEqual(ollama.calls, 0)
+
     def test_registry_routes_to_fastest_measured_healthy_provider(self):
         class FakeProvider:
             def __init__(self, config, result):

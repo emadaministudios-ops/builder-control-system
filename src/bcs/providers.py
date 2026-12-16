@@ -424,17 +424,20 @@ class ProviderRegistry:
                     (item for item in pool if item in self._latency_ewma),
                     key=lambda item: self._latency_ewma[item],
                 )
-                # Explore each configured provider once; after measurements
-                # exist, route to the fastest recently successful provider.
-                if unknown:
+                if known:
+                    # Reuse the fastest known healthy provider first. Unmeasured
+                    # providers stay available as automatic fallbacks, but must
+                    # not delay a provider that has already proved faster.
+                    pool = known + unknown
+                elif unknown:
+                    # On first use, sample the configured default first, then
+                    # retain every other compatible provider as a failover.
                     first = (
                         self._default_provider_id
                         if self._default_provider_id in unknown
                         else unknown[0]
                     )
-                    pool = [first] + [item for item in unknown if item != first] + known
-                else:
-                    pool = known
+                    pool = [first] + [item for item in unknown if item != first]
             return pool
 
     def complete(self, messages, *, provider_id: str | None = None,
@@ -443,9 +446,10 @@ class ProviderRegistry:
                  capability: str = "general") -> ProviderResponse:
         """Route to the fastest known healthy provider and fail over automatically.
 
-        An unmeasured provider is sampled before reusing a measured provider.
-        Failed providers enter a cooldown; only provider request failures trigger
-        failover. Input validation and application errors are not retried.
+        Known healthy providers are ordered by measured latency; unmeasured
+        providers remain available as automatic fallbacks. Failed providers enter
+        a cooldown; only provider request failures trigger failover. Input
+        validation and application errors are not retried.
         """
         if not self._providers:
             raise ProviderError("No model provider has been configured.")
