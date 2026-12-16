@@ -28,7 +28,7 @@ BCS stores only the SHA-256 digest in its API configuration. Calculate the diges
 python -c "import getpass,hashlib; token=getpass.getpass('Paste token: '); print(hashlib.sha256(token.encode()).hexdigest())"
 ```
 
-Configure `BCS_API_TOKEN_HASHES` as a JSON array. Example shape (replace the digest and identity with your own values):
+Configure `BCS_API_TOKEN_HASHES` as a JSON array. `BCS_API_TOKEN_HASHES_EXTRA` and `BCS_API_TOKEN_HASHES_REMOTE` are optional additive JSON arrays; they let operators add worker or hosted-dashboard tokens without replacing the existing token sets. Example shape (replace the digest and identity with your own values):
 
 ```json
 [
@@ -43,7 +43,8 @@ Configure `BCS_API_TOKEN_HASHES` as a JSON array. Example shape (replace the dig
       "approvals:read",
       "approvals:decide",
       "integrations:read",
-      "integrations:promote"
+      "integrations:promote",
+      "qa:execute"
     ]
   }
 ]
@@ -59,6 +60,7 @@ Available scopes currently used by the API:
 - `approvals:decide`
 - `integrations:read`
 - `integrations:promote` (human principals only)
+- `qa:execute` (human principals only)
 
 ## 3. Start the development server
 
