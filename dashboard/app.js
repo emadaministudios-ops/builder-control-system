@@ -2,7 +2,7 @@
 (() => {
 "use strict";
 const $ = id => document.getElementById(id);
-const state={base:location.origin,token:"",connected:false,view:"build",refreshing:false,pollTimer:null};
+const state={base:location.origin,token:"",connected:false,view:"build",refreshing:false,pollTimer:null,currentJobId:null,refreshBuildStatus:null};
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const short=(v,n=160)=>{const s=String(v??"");return s.length>n?s.slice(0,n)+"…":s;};
 const date=v=>v?new Date(v).toLocaleString():"—";
@@ -20,10 +20,23 @@ function setView(name){
  state.view=name;
  document.querySelectorAll(".view-panel").forEach(el=>el.classList.toggle("hidden",el.id!==name));
  document.querySelectorAll("[data-view]").forEach(el=>el.classList.toggle("active",el.dataset.view===name));
- if(state.connected)refresh().catch(e=>notice(e.message,true));
+ if(state.connected)refresh({quiet:true}).catch(e=>notice(e.message,true));
 }
-async function refresh(){
- if(!state.connected||state.refreshing)return;
+async function refresh({quiet=false}={}){
+ if(!state.connected){notice("Connect to the BCS API before refreshing.",true);return;}
+ if(state.refreshing)return;
+ if(state.view==="build"){
+  clearNotice();
+  if(typeof state.refreshBuildStatus==="function"){
+   await state.refreshBuildStatus();
+   if(!quiet)notice("Build status refreshed.");
+  }else{
+   await api("/health");
+   $("connection-label").textContent="API connected";
+   if(!quiet)notice("Connection checked. No active build is currently selected.");
+  }
+  return;
+ }
  state.refreshing=true;
  try{
   clearNotice();
@@ -37,6 +50,7 @@ async function refresh(){
   const results=await Promise.allSettled(calls);
   const errors=results.filter(x=>x.status==="rejected");
   if(errors.length)notice(errors.map(x=>x.reason.message).join(" · "),true);
+  else if(!quiet)notice("Workspace refreshed.");
   const val=i=>results[i]?.status==="fulfilled"?results[i].value:{};
   if(state.view==="work"){
    const tasks=val(0).tasks||[],jobs=val(1).jobs||[];
@@ -70,6 +84,7 @@ async function refresh(){
 }
 async function pollBuild(jobId){
  if(state.pollTimer)clearInterval(state.pollTimer);
+ state.currentJobId=jobId;
  const update=async()=>{
   try{
    const data=await api("/v1/execution-jobs/"+encodeURIComponent(jobId));
@@ -81,9 +96,10 @@ async function pollBuild(jobId){
    const deliverableReady=s.toLowerCase()==="completed"&&!taskFailure&&!qaPending;
    const headline=qaPending&&!taskFailure?"Work completed — final QA verification is still pending":deliverableReady?"Task completed":"Task incomplete — no final deliverable is available";
    $("build-result").innerHTML='<strong>'+esc(headline)+'</strong><div class="item-meta">Job: '+esc(job.job_id||jobId)+' · Updated: '+esc(date(job.updated_at||job.created_at))+'</div>'+(job.error?'<p class="item-meta">Execution details '+infoTip(job.error,"Execution issue details")+'</p>':"")+(lines?'<ul>'+lines+'</ul>':'<p>BCS is planning and executing this build. This response updates automatically.</p>');
-   if(done){clearInterval(state.pollTimer);state.pollTimer=null;notice(headline,!deliverableReady);$("latest-deliverable").classList.remove("hidden");if(deliverableReady){$("latest-deliverable").innerHTML='<div style="padding:14px"><strong>Completed deliverable</strong><p class="item-meta">'+esc(outcomes.length)+' verified task outcome(s). Individual files are available in Projects.</p><button class="button primary" id="open-latest-projects" type="button">View generated files</button></div>';$("open-latest-projects").addEventListener("click",()=>setView("projects"));}else{$("latest-deliverable").innerHTML='<div style="padding:14px"><strong>Work not ready for delivery</strong><p class="item-meta">BCS has not produced a verified final deliverable for this request. Diagnostic details are available from the information indicators.</p></div>';}}
+   if(done){clearInterval(state.pollTimer);state.pollTimer=null;state.currentJobId=null;state.refreshBuildStatus=null;notice(headline,!deliverableReady);$("latest-deliverable").classList.remove("hidden");if(deliverableReady){$("latest-deliverable").innerHTML='<div style="padding:14px"><strong>Completed deliverable</strong><p class="item-meta">'+esc(outcomes.length)+' verified task outcome(s). Individual files are available in Projects.</p><button class="button primary" id="open-latest-projects" type="button">View generated files</button></div>';$("open-latest-projects").addEventListener("click",()=>setView("projects"));}else{$("latest-deliverable").innerHTML='<div style="padding:14px"><strong>Work not ready for delivery</strong><p class="item-meta">BCS has not produced a verified final deliverable for this request. Diagnostic details are available from the information indicators.</p></div>';}}
   }catch(err){$("build-result").textContent="Build was accepted, but status retrieval failed: "+err.message;clearInterval(state.pollTimer);state.pollTimer=null;}
  };
+ state.refreshBuildStatus=update;
  $("build-result").classList.remove("hidden");
  state.pollTimer=setInterval(update,4000);
  await update();
@@ -93,8 +109,14 @@ $("connect-form").addEventListener("submit",async e=>{
  try{await api("/health");state.connected=true;$("connection-panel").classList.add("hidden");$("connection-label").textContent="API connected";notice("Connected to BCS.");await refresh();}
  catch(err){state.connected=false;notice(err.message,true);}
 });
-$("refresh").addEventListener("click",()=>refresh().catch(e=>notice(e.message,true)));
-$("refresh-projects").addEventListener("click",()=>{if(state.view==="projects")refresh().catch(e=>notice(e.message,true));});
+$("refresh").addEventListener("click",async()=>{
+ const button=$("refresh");if(button.disabled)return;button.disabled=true;button.setAttribute("aria-busy","true");
+ try{await refresh();}catch(e){notice(e.message,true);}finally{button.disabled=false;button.removeAttribute("aria-busy");}
+});
+$("refresh-projects").addEventListener("click",async()=>{
+ const button=$("refresh-projects");if(button.disabled)return;button.disabled=true;
+ try{await refresh();}catch(e){notice(e.message,true);}finally{button.disabled=false;}
+});
 function toggleNavigation(){const shell=$("app-shell");if(window.matchMedia("(max-width: 900px)").matches)shell.classList.toggle("sidebar-open");else shell.classList.toggle("sidebar-collapsed");}
 $("sidebar-toggle").addEventListener("click",toggleNavigation);
 $("sidebar-backdrop").addEventListener("click",()=>$("app-shell").classList.remove("sidebar-open"));
@@ -155,5 +177,5 @@ document.addEventListener("click",async e=>{
 });
 $("api-url").value=location.origin;
 setView("build");
-setInterval(()=>{if(state.connected&&!state.refreshing&&["work","reviews","integrations","projects"].includes(state.view))refresh().catch(()=>{});},15000);
+setInterval(()=>{if(state.connected&&!state.refreshing&&["work","reviews","integrations","projects"].includes(state.view))refresh({quiet:true}).catch(()=>{});},15000);
 })();
