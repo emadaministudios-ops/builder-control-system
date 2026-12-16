@@ -423,6 +423,19 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         self.assertIn("HTTP 401", health["cloud"]["last_error"])
         self.assertEqual(health["groq"]["state"], "available")
 
+    def test_registry_probes_all_cooling_providers_in_recovery_order(self):
+        registry = ProviderRegistry(default_provider_id="cloud")
+        registry.register(ProviderConfig(
+            "cloud", "https://api.example.com/v1", "primary",
+        ))
+        registry.register(ProviderConfig(
+            "backup", "https://backup.example.com/v1", "backup",
+        ))
+        with patch("bcs.providers.time.monotonic", return_value=100.0):
+            registry._cooldown_until.update({"cloud": 120.0, "backup": 130.0})
+            order = registry._candidate_order(None, "general")
+        self.assertEqual(order, ["cloud", "backup"])
+
     def test_planner_only_model_is_excluded_from_general_routing(self):
         class FakeProvider:
             def __init__(self, config, result):
