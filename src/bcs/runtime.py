@@ -1346,15 +1346,36 @@ def create_runtime(
             provider_configs_from_environment()
             if provider_configs is None else tuple(provider_configs)
         )
-        providers = ProviderRegistry(
-            default_provider_id=(
-                default_provider_id or os.environ.get("BCS_DEFAULT_PROVIDER")
-            )
+        configured_default = (
+            default_provider_id or os.environ.get("BCS_DEFAULT_PROVIDER")
         )
+        local_primary_allowed = (
+            os.environ.get("BCS_ALLOW_OLLAMA_PRIMARY", "").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        online_provider_ids = [
+            config.provider_id for config in configs
+            if config.provider_id != "ollama"
+            and not config.provider_id.startswith("ollama-")
+        ]
+        # A stale local setting must not silently put Ollama ahead of available
+        # online models. Local-first operation remains an explicit opt-in.
+        if (
+            not local_primary_allowed
+            and online_provider_ids
+            and (
+                configured_default is None
+                or configured_default == "ollama"
+                or configured_default.startswith("ollama-")
+            )
+        ):
+            configured_default = online_provider_ids[0]
+
+        providers = ProviderRegistry(default_provider_id=configured_default)
         for config in configs:
             providers.register(
                 config,
-                make_default=(config.provider_id == default_provider_id),
+                make_default=(config.provider_id == configured_default),
             )
         if providers.default_provider_id is not None and (
             providers.default_provider_id not in providers.provider_ids()
@@ -1376,7 +1397,16 @@ def create_runtime(
         planner = TaskPlanner(
             providers=providers,
             provider_id=(
-                os.environ.get("BCS_PLANNER_PROVIDER_ID") or default_provider_id
+                (
+                    os.environ.get("BCS_PLANNER_PROVIDER_ID")
+                    if local_primary_allowed or not online_provider_ids
+                    or not (
+                        (os.environ.get("BCS_PLANNER_PROVIDER_ID") or "").startswith("ollama")
+                    )
+                    else None
+                )
+                or configured_default
+                or (online_provider_ids[0] if online_provider_ids else None)
             ),
             max_steps=int(os.environ.get("BCS_PLANNER_MAX_STEPS", "12")),
             max_tokens=int(os.environ.get("BCS_PLANNER_MAX_TOKENS", "2048")),

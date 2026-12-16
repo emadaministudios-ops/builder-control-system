@@ -224,7 +224,41 @@ class RuntimeCompositionTests(unittest.TestCase):
                 default_provider_id="ollama",
             ) as runtime:
                 self.assertEqual(runtime.providers.provider_ids(), ("cloud", "ollama"))
-                self.assertEqual(runtime.providers.default_provider_id, "ollama")
+                self.assertEqual(runtime.providers.default_provider_id, "cloud")
+
+    def test_online_provider_overrides_stale_ollama_planner_setting(self):
+        configs = (
+            ProviderConfig("ollama", "http://127.0.0.1:11434/v1", "qwen3.5:4b"),
+            ProviderConfig(
+                "ollama-planner", "http://127.0.0.1:11434/v1", "qwen3.5:0.8b",
+                capabilities=("planning",),
+            ),
+            ProviderConfig("cloud", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            values = {"BCS_PLANNER_PROVIDER_ID": "ollama-planner"}
+            with patch.dict(os.environ, values, clear=True):
+                with create_runtime(
+                    Path(folder) / "online-first.sqlite3",
+                    provider_configs=configs,
+                    default_provider_id="ollama",
+                ) as runtime:
+                    self.assertEqual(runtime.providers.default_provider_id, "cloud")
+                    self.assertEqual(runtime.planner.provider_id, "cloud")
+
+    def test_explicit_local_primary_opt_in_is_respected(self):
+        configs = (
+            ProviderConfig("ollama", "http://127.0.0.1:11434/v1", "qwen3.5:4b"),
+            ProviderConfig("cloud", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.dict(os.environ, {"BCS_ALLOW_OLLAMA_PRIMARY": "true"}, clear=True):
+                with create_runtime(
+                    Path(folder) / "local-first.sqlite3",
+                    provider_configs=configs,
+                    default_provider_id="ollama",
+                ) as runtime:
+                    self.assertEqual(runtime.providers.default_provider_id, "ollama")
 
     def test_runtime_rejects_unconfigured_default_provider(self):
         with tempfile.TemporaryDirectory() as folder:
