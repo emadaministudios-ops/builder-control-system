@@ -27,6 +27,7 @@
       <button class="sidebar-link" type="button" id="connection-shortcut">⚙ <span>Connection settings</span></button>
       <div class="sidebar-foot">BCS · Bounded autonomy</div>
     </aside>
+    <button class="sidebar-backdrop" id="sidebar-backdrop" type="button" aria-label="Close navigation"></button>
 
     <main class="main">
       <header class="topbar">
@@ -56,7 +57,7 @@
         <div class="welcome-copy">
           <div class="eyebrow">BRAIN ORCHESTRATION · MULTI-AGENT BUILD TEAM</div>
           <h2>Describe the outcome.<br><span>BCS will take it from there.</span></h2>
-          <p>Plan, build, review, test and prepare deliverables in one workspace.</p>
+          <p>Ask for a specific deliverable. BCS will show the result here and list its files in Projects.</p>
         </div>
         <form id="chat-form" class="composer panel chat-composer">
           <label class="sr-only" for="chat-message">Ask BCS a question</label>
@@ -79,6 +80,7 @@
         </form>
         <div class="composer-note">Enter a task in plain language. Press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to start.</div>
         <div id="build-result" class="result hidden" aria-live="polite"></div>
+        <div id="latest-deliverable" class="panel hidden" aria-live="polite"></div>
       </section>
 
       <section id="overview" class="stats hidden">
@@ -98,7 +100,7 @@
         <div id="results-list" class="stack"><p class="empty">Completed task results will appear here.</p></div>
       </section>
 
-<section id="projects" class="panel content-panel view-panel hidden"><div class="section-heading"><div><span class="eyebrow">SAVED OUTPUTS</span><h2>Projects</h2><p>Saved generated projects and downloadable workspaces.</p></div><button id="refresh-projects" class="button" type="button">Refresh</button></div><div id="projects-list" class="stack"><p class="empty">Open Projects to load saved project records.</p></div></section>
+<section id="projects" class="panel content-panel view-panel hidden"><div class="section-heading"><div><span class="eyebrow">SAVED OUTPUTS</span><h2>Projects</h2><p>Newest work first. Open or download individual generated files—no archive required.</p></div><button id="refresh-projects" class="button" type="button">Refresh</button></div><div id="projects-list" class="stack"><p class="empty">Open Projects to load saved project records.</p></div></section>
       <section id="reviews" class="panel content-panel view-panel hidden">
         <div class="section-heading"><div><span class="eyebrow">HUMAN CONTROL</span><h2>Approvals & QA</h2><p>Sensitive actions remain subject to human approval. QA evidence is shown here.</p></div></div>
         <div id="approvals-list" class="stack"><p class="empty">No approval data loaded.</p></div>
