@@ -19,13 +19,34 @@ from bcs.qa_supervisor import QAReview, ReviewFinding, ReviewStatus
 from bcs.orchestrator import WorkerResult, WorkerResultStatus
 from bcs.workspace import Workspace
 from bcs.policy import OperatingMode
-from bcs.runtime import create_runtime
+from bcs.runtime import create_runtime, BCSRuntime
 from bcs.consultation import ConsultationRecord, ConsultationRoute, SpecialistAdvice
 from bcs.consultation_feedback import ConsultationOutcome
 from bcs.providers import ProviderConfig, ProviderError, ProviderResponse
 
 
 class RuntimeCompositionTests(unittest.TestCase):
+    def test_simple_request_uses_one_direct_builder_without_planner_call(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = create_runtime(Path(folder) / "direct.sqlite3")
+            try:
+                plan, records = runtime.plan_and_create_tasks(
+                    "Show me a simple PDF code example.",
+                    ["Provide a concise runnable example."],
+                )
+                self.assertEqual(len(plan.steps), 1)
+                self.assertEqual(plan.steps[0].role, "builder")
+                self.assertEqual(len(records), 1)
+                self.assertIn("BCS_EXECUTION_MODE=DIRECT", records[0].task.request_context)
+            finally:
+                runtime.close()
+
+    def test_delegation_classifier_reserves_team_planning_for_complex_requests(self):
+        self.assertFalse(BCSRuntime.should_delegate("Write a short Python PDF example."))
+        self.assertTrue(BCSRuntime.should_delegate(
+            "Build a full-stack platform with authentication, database migration, and payment integration."
+        ))
+
     def report(self):
         builder = QAReportBuilder(
             task_id="runtime-parent", qa_run_id="runtime-run",
