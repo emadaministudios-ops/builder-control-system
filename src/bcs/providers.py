@@ -413,7 +413,10 @@ class ProviderRegistry:
                 (item for item in candidates if item not in healthy),
                 key=lambda item: self._cooldown_until.get(item, 0.0),
             )
-            pool = healthy or cooling[:1]
+            # When every provider is cooling down, probe every configured
+            # candidate in earliest-recovery order. A single probe can miss a
+            # provider that has recovered and incorrectly dead-end a task.
+            pool = healthy or cooling
             if preferred in pool:
                 pool = [preferred] + [item for item in pool if item != preferred]
             elif preferred is not None:
