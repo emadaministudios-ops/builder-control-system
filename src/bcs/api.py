@@ -22,7 +22,8 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+import mimetypes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -313,11 +314,11 @@ def _register_default_workers(runtime: BCSRuntime, git_manager) -> tuple[str, ..
     """Register standard specialists against controller-owned isolated worktrees."""
     if git_manager is None or not runtime.providers.provider_ids():
         return ()
-    mode_name = os.environ.get("BCS_WORKER_MODE", "autonomous").strip().lower()
+    mode_name = os.environ.get("BCS_TASK_WORKER_MODE", "autonomous").strip().lower()
     try:
         mode = OperatingMode(mode_name)
     except ValueError as exc:
-        raise RuntimeError("BCS_WORKER_MODE must be supervised or autonomous.") from exc
+        raise RuntimeError("BCS_TASK_WORKER_MODE must be supervised or autonomous.") from exc
     roles = (
         "requirements-analyst", "architect", "frontend-developer",
         "backend-developer", "integration-engineer", "qa-engineer",
@@ -907,6 +908,34 @@ def create_app(
                 "changed_files": list(changed),
             })
         return {"projects": projects}
+
+    @app.get("/v1/projects/{project_id}/files/{file_path:path}")
+    def get_project_file(project_id: str, file_path: str, principal: Principal = Depends(require_principal)):
+        """Serve one safe project file directly instead of forcing an archive."""
+        require_scope(principal, "tasks:read")
+        manager = app.state.bcs_git_manager
+        if manager is None:
+            raise HTTPException(status_code=503, detail="Persistent project workspaces are not configured.")
+        try:
+            record = manager.record_for_group(project_id)
+            root = record.path.resolve(strict=True)
+            relative = Path(file_path)
+            if relative.is_absolute() or not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
+                raise ValueError("Unsafe file path.")
+            if any(part.startswith(".") or part.lower() in _IGNORED_ARCHIVE_PARTS for part in relative.parts):
+                raise ValueError("Hidden or cache files are not downloadable.")
+            if any(part.lower() in _SENSITIVE_ARCHIVE_NAMES for part in relative.parts) or relative.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}:
+                raise ValueError("Credential-like files are not downloadable.")
+            candidate = (root / relative).resolve(strict=True)
+            candidate.relative_to(root)
+            if not candidate.is_file() or candidate.is_symlink() or candidate.stat().st_size > 50 * 1024 * 1024:
+                raise ValueError("Requested file is missing or exceeds the 50 MB limit.")
+            media_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+            inline = media_type in {"application/pdf", "text/plain", "text/html", "text/css", "text/javascript", "application/json"}
+            return FileResponse(candidate, media_type=media_type, filename=candidate.name,
+                                content_disposition_type="inline" if inline else "attachment")
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=404, detail="Requested project file is unavailable.") from exc
 
     @app.get("/v1/projects/{project_id}/download")
     def download_project(project_id: str, principal: Principal = Depends(require_principal)):
