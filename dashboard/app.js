@@ -8,7 +8,7 @@ const short=(v,n=160)=>{const s=String(v??"");return s.length>n?s.slice(0,n)+"�
 const date=v=>v?new Date(v).toLocaleString():"—";
 const infoTip=(message,label="More information")=>'<span class="info-tip" tabindex="0" role="note" aria-label="'+esc(label)+'" title="'+esc(message)+'">i</span>';
 const statusClass=s=>["completed","passed","approved","promoted"].includes(String(s).toLowerCase())?"good":["failed","blocked","rejected","error"].includes(String(s).toLowerCase())?"bad":"warn";
-function notice(msg,bad=false){const el=$("notice");el.textContent=msg;el.classList.remove("hidden");el.style.borderColor=bad?"#78434a":"#6a5431";}
+function notice(msg,bad=false){const el=$("notice");el.innerHTML=bad?'BCS needs attention '+infoTip(msg,"Diagnostic details"):esc(msg);el.classList.remove("hidden");el.style.borderColor=bad?"#78434a":"#6a5431";}
 function clearNotice(){$("notice").classList.add("hidden");}
 async function api(path,options={}){
  const response=await fetch(state.base.replace(/\/$/,"")+path,{...options,headers:{"Authorization":"Bearer "+state.token,...(options.body?{"Content-Type":"application/json"}:{}),...(options.headers||{})}});
@@ -78,9 +78,9 @@ async function pollBuild(jobId){
    const taskFailure=outcomes.some(o=>["failed","blocked","error"].includes(String(o.state||"").toLowerCase())||String(o.qa?.status||"").toLowerCase()==="blocked");
    const lines=outcomes.map(o=>'<li>'+esc(o.worker_id||o.task_id||"Agent")+': '+esc(o.state||"pending")+(o.result?.summary?" — "+esc(short(o.result.summary,240)):"")+(o.reason?" "+infoTip(o.reason,"Task handoff details"):"")+(o.qa?.status?" · QA: "+esc(o.qa.status):"")+(o.qa?.reason?" "+infoTip(o.qa.reason,"QA status details"):"")+'</li>').join("");
    const done=["completed","partial","failed","cancelled","blocked"].includes(s.toLowerCase());
-   const headline=s.toLowerCase()==="partial"&&qaPending&&!taskFailure?"Work completed — final QA verification is still pending":s.toLowerCase()==="partial"?"Partial completion — inspect the specific task outcomes below":"Build "+s;
+   const headline=s.toLowerCase()==="partial"&&qaPending&&!taskFailure?"Work completed — final QA verification is still pending":s.toLowerCase()==="completed"&&!taskFailure?"Task completed":"Task incomplete — no final deliverable is available";
    $("build-result").innerHTML='<strong>'+esc(headline)+'</strong><div class="item-meta">Job: '+esc(job.job_id||jobId)+' · Updated: '+esc(date(job.updated_at||job.created_at))+'</div>'+(job.error?'<p class="item-meta">Execution details '+infoTip(job.error,"Execution issue details")+'</p>':"")+(lines?'<ul>'+lines+'</ul>':'<p>BCS is planning and executing this build. This response updates automatically.</p>');
-   if(done){clearInterval(state.pollTimer);state.pollTimer=null;notice(headline);$("latest-deliverable").classList.remove("hidden");$("latest-deliverable").innerHTML='<div style="padding:14px"><strong>Latest build result</strong><p class="item-meta">'+esc(headline)+' · '+esc(outcomes.length)+' recorded outcome(s). Individual files are available in Projects.</p><button class="button primary" id="open-latest-projects" type="button">View generated files</button></div>';$("open-latest-projects").addEventListener("click",()=>setView("projects"));}
+   if(done){clearInterval(state.pollTimer);state.pollTimer=null;notice(headline,!(s.toLowerCase()==="completed"&&!taskFailure));$("latest-deliverable").classList.remove("hidden");if(s.toLowerCase()==="completed"&&!taskFailure&&!qaPending){$("latest-deliverable").innerHTML='<div style="padding:14px"><strong>Completed deliverable</strong><p class="item-meta">'+esc(outcomes.length)+' verified task outcome(s). Individual files are available in Projects.</p><button class="button primary" id="open-latest-projects" type="button">View generated files</button></div>';$("open-latest-projects").addEventListener("click",()=>setView("projects"));}else{$("latest-deliverable").innerHTML='<div style="padding:14px"><strong>Work not ready for delivery</strong><p class="item-meta">BCS has not produced a verified final deliverable for this request. Diagnostic details are available from the information indicators.</p></div>';}}
   }catch(err){$("build-result").textContent="Build was accepted, but status retrieval failed: "+err.message;clearInterval(state.pollTimer);state.pollTimer=null;}
  };
  $("build-result").classList.remove("hidden");
@@ -116,7 +116,7 @@ $("chat-form").addEventListener("submit",async e=>{
   result.querySelector(".response-body").textContent=data.reply;
   $("chat-message").value="";
  }catch(err){
-  result.textContent="Builder Control System could not answer: "+err.message;
+  result.innerHTML='BCS could not complete this response. '+infoTip(err.message,"Response diagnostics");
   notice(err.message,true);
  }finally{
   btn.disabled=false;btn.textContent="↑";
@@ -130,7 +130,7 @@ $("build-form").addEventListener("submit",async e=>{
   const data=await api("/v1/builds",{method:"POST",body:JSON.stringify({objective:$("objective").value.trim(),acceptance_criteria:[]})});
   const jobId=data.job?.job_id;if(!jobId)throw new Error("No execution job ID was returned by BCS.");
   $("objective").value="";await pollBuild(jobId);
- }catch(err){$("build-result").textContent="Build could not start: "+err.message;notice(err.message,true);}
+ }catch(err){$("build-result").innerHTML='BCS could not start or complete the task. '+infoTip(err.message,"Build diagnostics");notice(err.message,true);}
  finally{btn.disabled=false;btn.textContent="↗";}
 });
 $("objective").addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="Enter")$("build-form").requestSubmit();});
