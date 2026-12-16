@@ -65,6 +65,7 @@ class BCSRuntime:
         criteria = tuple(acceptance_criteria or ())
         signals = (
             "full-stack", "full stack", "end-to-end", "across the repo",
+            "build an api", "implement an api", "design an api",
             "multiple services", "multiple applications", "multiple modules",
             "frontend and backend", "backend and frontend", "api and ui",
             "database migration", "migrate the database", "authentication",
