@@ -390,11 +390,11 @@ def create_app(
     execution_handler = None
     if active_git_manager is not None:
         provider_available = bool(active_runtime.providers.provider_ids())
-        mode_name = os.environ.get("BCS_WORKER_MODE", "autonomous").strip().lower()
+        mode_name = os.environ.get("BCS_TASK_WORKER_MODE", "autonomous").strip().lower()
         try:
             worker_mode = OperatingMode(mode_name)
         except ValueError as exc:
-            raise RuntimeError("BCS_WORKER_MODE must be supervised or autonomous.") from exc
+            raise RuntimeError("BCS_TASK_WORKER_MODE must be supervised or autonomous.") from exc
         qa_supervisor = (
             active_runtime.create_qa_supervisor(
                 workspace_factory=active_git_manager.workspace_for_task,
@@ -479,7 +479,7 @@ def create_app(
                             continue
                         try:
                             mode = OperatingMode(os.environ.get(
-                                "BCS_QA_MODE", os.environ.get("BCS_WORKER_MODE", "autonomous")
+                                "BCS_QA_MODE", os.environ.get("BCS_TASK_WORKER_MODE", "autonomous")
                             ).strip().lower())
                             from .qa_runner import QACheckSpec
                             packaging = active_runtime.run_executable_qa(
@@ -643,7 +643,7 @@ def create_app(
                         )
                         try:
                             mode = OperatingMode(os.environ.get(
-                                "BCS_QA_MODE", os.environ.get("BCS_WORKER_MODE", "autonomous")
+                                "BCS_QA_MODE", os.environ.get("BCS_TASK_WORKER_MODE", "autonomous")
                             ).strip().lower())
                             active_runtime.run_integration_qa(
                                 manager=active_git_manager,
@@ -724,7 +724,7 @@ def create_app(
             )
             try:
                 mode = OperatingMode(os.environ.get(
-                    "BCS_QA_MODE", os.environ.get("BCS_WORKER_MODE", "autonomous")
+                    "BCS_QA_MODE", os.environ.get("BCS_TASK_WORKER_MODE", "autonomous")
                 ).strip().lower())
             except ValueError as exc:
                 raise RuntimeError("BCS_QA_MODE must be supervised or autonomous.") from exc
@@ -830,7 +830,7 @@ def create_app(
         if item.strip()
     )
     app.state.bcs_qa_mode = os.environ.get(
-        "BCS_QA_MODE", os.environ.get("BCS_WORKER_MODE", "autonomous")
+        "BCS_QA_MODE", os.environ.get("BCS_TASK_WORKER_MODE", "autonomous")
     ).strip().lower()
     app.state.bcs_docker_executable = os.environ.get("BCS_DOCKER_EXECUTABLE", "docker")
     app.state.bcs_remote_qa_enabled = remote_qa_enabled
