@@ -62,7 +62,7 @@ class BCSAPITests(unittest.TestCase):
         self.assertEqual(script.status_code, 200)
         self.assertIn("/v1/builds", script.text)
         self.assertIn("build-history", script.text)
-        self.assertIn("exclude_provider_ids", self.client.get("/dashboard/app.js").text)
+        self.assertIn("Select a previous build", script.text)
 
     def test_health_is_available_without_credentials(self):
         response = self.client.get("/health")
