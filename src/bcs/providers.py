@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -26,6 +28,7 @@ class ProviderConfig:
     api_key_env: str | None = None
     timeout_seconds: float = 30.0
     max_response_bytes: int = 1_000_000
+    capabilities: tuple[str, ...] = ("general", "coding", "planning")
 
     def __post_init__(self) -> None:
         if not self.provider_id.strip() or not self.model.strip():
@@ -50,6 +53,20 @@ class ProviderConfig:
             raise ValueError("Response byte limit must be an integer of at least 1024.")
         if self.api_key_env is not None and not self.api_key_env.strip():
             raise ValueError("API key environment variable name cannot be blank.")
+        allowed_capabilities = {"general", "coding", "planning"}
+        if not isinstance(self.capabilities, (tuple, list)):
+            raise ValueError("Provider capabilities must be a list or tuple.")
+        normalized_capabilities = tuple(self.capabilities)
+        if (
+            not normalized_capabilities
+            or any(
+                not isinstance(item, str) or item not in allowed_capabilities
+                for item in normalized_capabilities
+            )
+            or len(set(normalized_capabilities)) != len(normalized_capabilities)
+        ):
+            raise ValueError("Provider capabilities must be unique supported capability names.")
+        object.__setattr__(self, "capabilities", normalized_capabilities)
 
 
 @dataclass(frozen=True)
@@ -292,63 +309,192 @@ class OpenAICompatibleProvider:
 
 
 class ProviderRegistry:
-    """Explicit provider selection; never silently switches models on failure."""
+    """Adaptive provider router with bounded failover and failure cooldowns."""
 
-    def __init__(self, *, default_provider_id: str | None = None) -> None:
+    def __init__(
+        self, *, default_provider_id: str | None = None,
+        cooldown_seconds: float = 30.0,
+    ) -> None:
+        if not isinstance(cooldown_seconds, (int, float)) or cooldown_seconds <= 0:
+            raise ValueError("Provider cooldown must be positive.")
         self._providers: dict[str, OpenAICompatibleProvider] = {}
         self._default_provider_id = default_provider_id
+        self._cooldown_seconds = float(cooldown_seconds)
+        self._latency_ewma: dict[str, float] = {}
+        self._cooldown_until: dict[str, float] = {}
+        self._consecutive_failures: dict[str, int] = {}
+        self._last_error: dict[str, str] = {}
+        self._lock = threading.RLock()
 
     def register(self, config: ProviderConfig, *, make_default: bool = False) -> None:
-        if config.provider_id in self._providers:
-            raise ValueError("Provider ID is already registered.")
-        self._providers[config.provider_id] = OpenAICompatibleProvider(config)
-        if make_default or self._default_provider_id is None:
-            self._default_provider_id = config.provider_id
+        with self._lock:
+            if config.provider_id in self._providers:
+                raise ValueError("Provider ID is already registered.")
+            self._providers[config.provider_id] = OpenAICompatibleProvider(config)
+            if make_default or self._default_provider_id is None:
+                self._default_provider_id = config.provider_id
 
     def provider_ids(self) -> tuple[str, ...]:
-        return tuple(sorted(self._providers))
+        with self._lock:
+            return tuple(sorted(self._providers))
 
     @property
     def default_provider_id(self) -> str | None:
         return self._default_provider_id
 
+    def health_snapshot(self) -> list[dict]:
+        """Return safe routing diagnostics without credentials or request content."""
+        now = time.monotonic()
+        with self._lock:
+            rows = []
+            for provider_id in self._providers:
+                until = self._cooldown_until.get(provider_id, 0.0)
+                config = getattr(self._providers[provider_id], "config", None)
+                rows.append({
+                    "provider_id": provider_id,
+                    "capabilities": list(config.capabilities) if config is not None else ["general", "coding", "planning"],
+                    "state": "cooldown" if until > now else "available",
+                    "average_latency_ms": round(self._latency_ewma[provider_id] * 1000)
+                    if provider_id in self._latency_ewma else None,
+                    "consecutive_failures": self._consecutive_failures.get(provider_id, 0),
+                    "last_error": self._last_error.get(provider_id),
+                    "cooldown_seconds": round(max(0.0, until - now), 1),
+                })
+            return rows
+
+    @staticmethod
+    def _cooldown_for(error: ProviderError, base: float) -> float:
+        message = str(error).lower()
+        if "http 401" in message or "http 403" in message or "http 402" in message:
+            return max(base, 300.0)
+        if "http 429" in message:
+            return max(base, 60.0)
+        if "http 404" in message:
+            return max(base, 180.0)
+        if "timeout" in message or "could not reach" in message:
+            return max(base, 20.0)
+        if "http 5" in message:
+            return max(base, 20.0)
+        return base
+
+    def _candidate_order(
+        self, preferred: str | None, capability: str,
+    ) -> list[str]:
+        now = time.monotonic()
+        with self._lock:
+            if capability not in {"general", "coding", "planning"}:
+                raise ValueError("Unsupported model routing capability.")
+            candidates = list(self._providers)
+            if preferred is not None and preferred not in self._providers:
+                raise ProviderError("Requested model provider is not registered.")
+            candidates = [
+                item for item in candidates
+                if capability in getattr(
+                    getattr(self._providers[item], "config", None),
+                    "capabilities", ("general", "coding", "planning"),
+                )
+            ]
+            if not candidates:
+                raise ProviderError(
+                    f"No configured model provider supports the {capability} capability."
+                )
+            if preferred is not None and preferred not in candidates:
+                raise ProviderError(
+                    f"Requested model provider does not support the {capability} capability."
+                )
+            # A provider still cooling down is not repeatedly called while a
+            # healthy alternative exists. If all are cooling down, probe the
+            # one whose cooldown expires first rather than dead-ending routing.
+            healthy = [
+                item for item in candidates
+                if self._cooldown_until.get(item, 0.0) <= now
+            ]
+            cooling = sorted(
+                (item for item in candidates if item not in healthy),
+                key=lambda item: self._cooldown_until.get(item, 0.0),
+            )
+            pool = healthy or cooling[:1]
+            if preferred in pool:
+                pool = [preferred] + [item for item in pool if item != preferred]
+            elif preferred is not None:
+                pool = pool + [preferred]
+            if preferred is None:
+                unknown = [item for item in pool if item not in self._latency_ewma]
+                known = sorted(
+                    (item for item in pool if item in self._latency_ewma),
+                    key=lambda item: self._latency_ewma[item],
+                )
+                if known:
+                    # Reuse the fastest known healthy provider first. Unmeasured
+                    # providers stay available as automatic fallbacks, but must
+                    # not delay a provider that has already proved faster.
+                    pool = known + unknown
+                elif unknown:
+                    # On first use, sample the configured default first, then
+                    # retain every other compatible provider as a failover.
+                    first = (
+                        self._default_provider_id
+                        if self._default_provider_id in unknown
+                        else unknown[0]
+                    )
+                    pool = [first] + [item for item in unknown if item != first]
+            return pool
+
     def complete(self, messages, *, provider_id: str | None = None,
                  temperature: float = 0.2, max_tokens: int = 1024,
-                 json_mode: bool = False) -> ProviderResponse:
-        """Try the selected provider first, then independent registered backups.
+                 json_mode: bool = False,
+                 capability: str = "general") -> ProviderResponse:
+        """Route to the fastest known healthy provider and fail over automatically.
 
-        Only provider request failures trigger failover. Input validation and
-        application errors are not retried against another provider.
+        Known healthy providers are ordered by measured latency; unmeasured
+        providers remain available as automatic fallbacks. Failed providers enter
+        a cooldown; only provider request failures trigger failover. Input
+        validation and application errors are not retried.
         """
-        selected = provider_id or self._default_provider_id
-        if selected is None:
+        if not self._providers:
             raise ProviderError("No model provider has been configured.")
-        if selected not in self._providers:
-            raise ProviderError("Requested model provider is not registered.")
-
-        order = []
-        seen_targets = set()
-        for candidate in [selected, *(item for item in self._providers if item != selected)]:
-            config = getattr(self._providers[candidate], "config", None)
-            if config is not None:
-                target = (config.base_url.lower().rstrip("/"), config.model)
-                if target in seen_targets:
-                    # Different IDs pointing at the same endpoint and model are
-                    # not independent backups. Retrying the same local model can
-                    # waste another full provider timeout window.
-                    continue
-                seen_targets.add(target)
-            order.append(candidate)
+        order = self._candidate_order(provider_id, capability)
         failures = []
         for candidate in order:
+            provider = self._providers[candidate]
+            config = getattr(provider, "config", None)
+            if config is not None:
+                target = (config.base_url.lower().rstrip("/"), config.model)
+                if any(
+                    other != candidate
+                    and getattr(self._providers[other], "config", None) is not None
+                    and (
+                        self._providers[other].config.base_url.lower().rstrip("/"),
+                        self._providers[other].config.model,
+                    ) == target
+                    for other in order[:order.index(candidate)]
+                ):
+                    continue
+            started = time.monotonic()
             try:
-                return self._providers[candidate].complete(
+                result = provider.complete(
                     messages, temperature=temperature, max_tokens=max_tokens,
                     json_mode=json_mode,
                 )
+                elapsed = max(0.001, time.monotonic() - started)
+                with self._lock:
+                    previous = self._latency_ewma.get(candidate)
+                    self._latency_ewma[candidate] = (
+                        elapsed if previous is None else previous * 0.7 + elapsed * 0.3
+                    )
+                    self._consecutive_failures[candidate] = 0
+                    self._cooldown_until.pop(candidate, None)
+                    self._last_error.pop(candidate, None)
+                return result
             except ProviderError as exc:
-                # ProviderError messages are deliberately sanitized by adapters.
                 failures.append(f"{candidate}: {str(exc)[:240]}")
+                cooldown = self._cooldown_for(exc, self._cooldown_seconds)
+                with self._lock:
+                    self._consecutive_failures[candidate] = (
+                        self._consecutive_failures.get(candidate, 0) + 1
+                    )
+                    self._cooldown_until[candidate] = time.monotonic() + cooldown
+                    self._last_error[candidate] = str(exc)[:240]
         raise ProviderError(
             "All configured model providers failed. " + " | ".join(failures)
         )
@@ -381,6 +527,7 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
                 "BCS_OLLAMA_PLANNER_TIMEOUT_SECONDS",
                 os.environ.get("BCS_OLLAMA_TIMEOUT_SECONDS", "180"),
             )),
+            capabilities=("planning",),
         ))
 
     cloud_model = os.environ.get("BCS_CLOUD_MODEL")
@@ -395,6 +542,7 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
             base_url=cloud_url,
             model=cloud_model,
             api_key_env=os.environ.get("BCS_CLOUD_API_KEY_ENV", "OPENAI_API_KEY"),
+            timeout_seconds=float(os.environ.get("BCS_CLOUD_TIMEOUT_SECONDS", "30")),
         ))
     # Optional independent providers are configured as a JSON array. Secrets
     # remain in separately managed environment variables, never in this JSON.
@@ -413,6 +561,7 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
             base_url = item.get("base_url")
             model = item.get("model")
             api_key_env = item.get("api_key_env")
+            capabilities = item.get("capabilities", ("general", "coding", "planning"))
             if not all(isinstance(value, str) and value.strip()
                        for value in (provider_id, base_url, model, api_key_env)):
                 raise ValueError(
@@ -424,8 +573,20 @@ def provider_configs_from_environment() -> tuple[ProviderConfig, ...]:
                 model=model,
                 api_key_env=api_key_env,
                 timeout_seconds=float(item.get("timeout_seconds", 30.0)),
+                capabilities=tuple(capabilities) if isinstance(capabilities, (list, tuple)) else (),
             ))
-    return tuple(configs)
+    # Prefer independent online providers before local Ollama fallbacks. This
+    # keeps cloud capacity available when one online provider is rate-limited,
+    # and only uses local inference after all configured online providers fail.
+    online = [
+        item for item in configs
+        if item.provider_id != "ollama" and not item.provider_id.startswith("ollama-")
+    ]
+    local = [
+        item for item in configs
+        if item.provider_id == "ollama" or item.provider_id.startswith("ollama-")
+    ]
+    return tuple((*online, *local))
 
 
 __all__ = [

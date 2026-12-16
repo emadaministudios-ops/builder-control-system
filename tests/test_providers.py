@@ -287,6 +287,7 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
             "BCS_CLOUD_MODEL": "cloud-model",
             "BCS_CLOUD_BASE_URL": "https://api.example.com/v1",
             "BCS_CLOUD_API_KEY_ENV": "MY_MODEL_KEY",
+            "BCS_CLOUD_TIMEOUT_SECONDS": "22",
         }
         with patch.dict(os.environ, values, clear=True):
             configs = provider_configs_from_environment()
@@ -299,13 +300,166 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
         planner = next(item for item in configs if item.provider_id == "ollama-planner")
         self.assertEqual(planner.model, "qwen3.5:0.8b")
         self.assertEqual(planner.timeout_seconds, 180.0)
+        self.assertEqual(planner.capabilities, ("planning",))
         cloud = next(item for item in configs if item.provider_id == "cloud")
         self.assertEqual(cloud.api_key_env, "MY_MODEL_KEY")
+        self.assertEqual(cloud.timeout_seconds, 22.0)
 
     def test_partial_cloud_configuration_is_rejected(self):
         with patch.dict(os.environ, {"BCS_CLOUD_MODEL": "cloud-model"}, clear=True):
             with self.assertRaises(ValueError):
                 provider_configs_from_environment()
+
+    def test_online_providers_are_ordered_before_local_ollama_fallbacks(self):
+        backups = [{
+            "provider_id": "groq",
+            "base_url": "https://api.groq.com/openai/v1",
+            "model": "openai/gpt-oss-120b",
+            "api_key_env": "GROQ_API_KEY",
+        }]
+        values = {
+            "BCS_OLLAMA_MODEL": "qwen3.5:4b",
+            "BCS_OLLAMA_PLANNER_MODEL": "qwen3.5:0.8b",
+            "BCS_CLOUD_MODEL": "gpt-6.2-sol",
+            "BCS_CLOUD_BASE_URL": "https://api.openai.com/v1",
+            "BCS_BACKUP_PROVIDERS": json.dumps(backups),
+        }
+        with patch.dict(os.environ, values, clear=True):
+            configs = provider_configs_from_environment()
+        self.assertEqual(
+            [item.provider_id for item in configs],
+            ["cloud", "groq", "ollama", "ollama-planner"],
+        )
+
+    def test_registry_prefers_known_fast_provider_before_unmeasured_fallbacks(self):
+        class FakeProvider:
+            def __init__(self, config, result):
+                self.config = config
+                self.result = result
+                self.calls = 0
+            def complete(self, messages, **kwargs):
+                self.calls += 1
+                return self.result
+
+        registry = ProviderRegistry(default_provider_id="cloud")
+        cloud_config = ProviderConfig("cloud", "https://api.openai.com/v1", "cloud-model")
+        ollama_config = ProviderConfig(
+            "ollama", "http://127.0.0.1:11434/v1", "qwen3.5:4b"
+        )
+        registry.register(cloud_config)
+        registry.register(ollama_config)
+        cloud = FakeProvider(
+            cloud_config, ProviderResponse("cloud", "cloud-model", "Fast response")
+        )
+        ollama = FakeProvider(
+            ollama_config, ProviderResponse("ollama", "qwen3.5:4b", "Fallback response")
+        )
+        registry._providers["cloud"] = cloud
+        registry._providers["ollama"] = ollama
+        registry._latency_ewma["cloud"] = 0.05
+
+        result = registry.complete([{"role": "user", "content": "Answer."}])
+        self.assertEqual(result.provider_id, "cloud")
+        self.assertEqual(cloud.calls, 1)
+        self.assertEqual(ollama.calls, 0)
+
+    def test_registry_routes_to_fastest_measured_healthy_provider(self):
+        class FakeProvider:
+            def __init__(self, config, result):
+                self.config = config
+                self.result = result
+                self.calls = 0
+            def complete(self, messages, **kwargs):
+                self.calls += 1
+                return self.result
+
+        registry = ProviderRegistry(default_provider_id="cloud")
+        cloud_config = ProviderConfig("cloud", "https://api.openai.com/v1", "cloud-model")
+        groq_config = ProviderConfig("groq", "https://api.groq.com/openai/v1", "groq-model")
+        registry.register(cloud_config)
+        registry.register(groq_config)
+        cloud = FakeProvider(cloud_config, ProviderResponse("cloud", "cloud-model", "cloud"))
+        groq = FakeProvider(groq_config, ProviderResponse("groq", "groq-model", "groq"))
+        registry._providers["cloud"] = cloud
+        registry._providers["groq"] = groq
+        registry._latency_ewma.update({"cloud": 0.4, "groq": 0.05})
+
+        result = registry.complete([{"role": "user", "content": "Answer."}])
+        self.assertEqual(result.provider_id, "groq")
+        self.assertEqual(groq.calls, 1)
+        self.assertEqual(cloud.calls, 0)
+
+    def test_registry_cools_down_failed_provider_and_exposes_safe_diagnostics(self):
+        class FakeProvider:
+            def __init__(self, config, result=None, error=None):
+                self.config = config
+                self.result = result
+                self.error = error
+                self.calls = 0
+            def complete(self, messages, **kwargs):
+                self.calls += 1
+                if self.error:
+                    raise self.error
+                return self.result
+
+        registry = ProviderRegistry(default_provider_id="cloud")
+        cloud_config = ProviderConfig("cloud", "https://api.openai.com/v1", "cloud-model")
+        groq_config = ProviderConfig("groq", "https://api.groq.com/openai/v1", "groq-model")
+        registry.register(cloud_config)
+        registry.register(groq_config)
+        cloud = FakeProvider(cloud_config, error=ProviderError("Model provider returned HTTP 401."))
+        groq = FakeProvider(groq_config, result=ProviderResponse("groq", "groq-model", "Backup"))
+        registry._providers["cloud"] = cloud
+        registry._providers["groq"] = groq
+
+        first = registry.complete([{"role": "user", "content": "Answer."}])
+        second = registry.complete([{"role": "user", "content": "Answer again."}])
+        self.assertEqual(first.provider_id, "groq")
+        self.assertEqual(second.provider_id, "groq")
+        self.assertEqual(cloud.calls, 1)
+        self.assertEqual(groq.calls, 2)
+        health = {item["provider_id"]: item for item in registry.health_snapshot()}
+        self.assertEqual(health["cloud"]["state"], "cooldown")
+        self.assertIn("HTTP 401", health["cloud"]["last_error"])
+        self.assertEqual(health["groq"]["state"], "available")
+
+    def test_planner_only_model_is_excluded_from_general_routing(self):
+        class FakeProvider:
+            def __init__(self, config, result):
+                self.config = config
+                self.result = result
+            def complete(self, messages, **kwargs):
+                return self.result
+
+        registry = ProviderRegistry(default_provider_id="cloud")
+        cloud_config = ProviderConfig("cloud", "https://api.openai.com/v1", "cloud-model")
+        planner_config = ProviderConfig(
+            "ollama-planner", "http://localhost:11434/v1", "small-planner",
+            capabilities=("planning",),
+        )
+        registry.register(cloud_config)
+        registry.register(planner_config)
+        registry._providers["cloud"] = FakeProvider(
+            cloud_config, ProviderResponse("cloud", "cloud-model", "General")
+        )
+        registry._providers["ollama-planner"] = FakeProvider(
+            planner_config, ProviderResponse("ollama-planner", "small-planner", "Plan")
+        )
+        registry._latency_ewma.update({"cloud": 0.4, "ollama-planner": 0.001})
+
+        general = registry.complete([{"role": "user", "content": "Chat."}])
+        planning = registry.complete(
+            [{"role": "user", "content": "Plan."}], capability="planning"
+        )
+        self.assertEqual(general.provider_id, "cloud")
+        self.assertEqual(planning.provider_id, "ollama-planner")
+
+        with self.assertRaises(ProviderError):
+            registry.complete(
+                [{"role": "user", "content": "Chat."}],
+                provider_id="ollama-planner",
+                capability="general",
+            )
 
     def test_registry_fails_over_to_independent_backup_provider(self):
         class FakeProvider:

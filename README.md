@@ -25,33 +25,40 @@ Then open:
 - Dashboard: http://127.0.0.1:8000/dashboard/
 - Health: http://127.0.0.1:8000/health
 
-The launcher loads machine-local configuration, decrypts the Groq credential with Windows DPAPI, configures local Ollama, prepares the trusted Git workspace and starts the API. Do not copy the local token or encrypted credential into this repository.
+The launcher loads machine-local configuration, prepares the trusted Git workspace, optionally starts Ollama, unlocks provider credentials and starts the API. Do not copy local tokens, API keys, encrypted vault files or DPAPI caches into this repository.
 
-## Model configuration
+## Model configuration and routing
 
-BCS supports multiple OpenAI-compatible providers and ordered fallback.
+BCS supports multiple OpenAI-compatible cloud providers and local Ollama models. Unpinned requests are routed adaptively:
 
-The current launcher configuration uses:
+- BCS filters providers by task capability (general chat, coding or planning), samples suitable configured providers, measures successful response latency and prefers the fastest measured healthy provider.
+- The lightweight `ollama-planner` model is planning-only; it cannot be selected for general chat or coding work.
+- Failed providers enter a cooldown based on the failure type, avoiding repeated waits on invalid credentials, billing errors, rate limits, missing models or unreachable endpoints.
+- Online providers are tried before local Ollama fallbacks during initial discovery.
+- Set `BCS_PLANNER_PROVIDER_ID` only when deliberately pinning the planner. The supported local launcher leaves it unset so planning can use adaptive routing.
+- `BCS_DEFAULT_PROVIDER` is only the initial sampling preference; it is not a permanent provider lock.
+- The visible assistant identity remains **BCS**. Provider IDs and sanitized failure reasons are available through the authenticated `GET /v1/providers/health` diagnostics endpoint.
 
-- **Groq** as the preferred cloud provider.
-- **Ollama / qwen3.5:4b** as the local specialist-worker fallback.
-- **Ollama / qwen3.5:0.8b** as the lightweight planner. It is unloaded immediately after planning when it differs from the worker model, preventing both models from staying resident together on the 8 GB development machine.
-
-Relevant environment settings:
+The current local launcher has OpenAI and Groq cloud definitions, plus Ollama `qwen3.5:4b` and `qwen3.5:0.8b` local definitions. Only providers with valid configured credentials and model IDs are usable.
 
 | Variable | Purpose |
 |---|---|
-| `BCS_DEFAULT_PROVIDER` | Preferred provider for specialist workers |
-| `BCS_BACKUP_PROVIDERS` | Additional cloud provider definitions |
+| `BCS_DEFAULT_PROVIDER` | Initial provider sampling preference |
+| `BCS_BACKUP_PROVIDERS` | Additional cloud provider definitions; secrets stay in environment variables |
+| `BCS_CLOUD_TIMEOUT_SECONDS` | Bounded request timeout for the cloud provider |
 | `BCS_OLLAMA_MODEL` | Local specialist-worker model |
 | `BCS_OLLAMA_BASE_URL` | Local Ollama endpoint |
-| `BCS_OLLAMA_PLANNER_MODEL` | Model used by BRAIN planning; a different planner model is unloaded after each call |
-| `BCS_PLANNER_PROVIDER_ID` | Provider ID used by BRAIN planning |
+| `BCS_OLLAMA_PLANNER_MODEL` | Lightweight local planner model |
+| `BCS_PLANNER_PROVIDER_ID` | Optional explicit planner pin; leave unset for adaptive routing |
 | `BCS_PLANNER_MAX_TOKENS` | Planning response limit |
 | `BCS_WORKER_MAX_TOKENS` | Specialist response limit |
 | `BCS_MAX_CONCURRENCY` | Maximum concurrent specialist calls (the launcher sets 1 for low-memory stability) |
 
-The Windows launcher stores the Groq key in a user-scoped DPAPI-protected file. Supply or rotate provider keys through the launcher key setup flow; never commit plaintext keys, bearer tokens, or local configuration files.
+### Portable credential storage
+
+The Windows launcher supports an encrypted, portable provider-key vault. Initialize it with `Initialize-BCSCredentialVault.ps1`, export only the encrypted `credentials.vault` file for backup, and restore it on another PC with `Import-BCSCredentialVault.ps1`. The vault uses a user-held passphrase; Windows DPAPI caches that passphrase locally for convenience. Never copy the DPAPI cache to another PC. See [Portable Credential Vault](docs/credential-vault.md) for the full procedure.
+
+When no portable vault has been initialized, the launcher continues to use the existing environment-variable and DPAPI credential sources.
 
 ## Docker QA
 
@@ -100,6 +107,7 @@ Do not report a build or test as successful unless it was executed and its resul
 ## Project documentation
 
 - [API setup](docs/operations/api-setup.md)
+- [Portable Credential Vault](docs/credential-vault.md)
 - [System overview](docs/architecture/system-overview.md)
 - [Worker execution](docs/architecture/worker-execution.md)
 - [Component assessment](docs/architecture/component-assessment.md)

@@ -277,6 +277,7 @@ class TaskPlanner:
                 temperature=0.1,
                 max_tokens=self.max_tokens,
                 json_mode=True,
+                capability="planning",
             )
         except ProviderError:
             raise
@@ -312,6 +313,7 @@ class TaskPlanner:
                 temperature=0.0,
                 max_tokens=self.max_tokens,
                 json_mode=True,
+                capability="planning",
             )
             try:
                 return self._validate(correction.content, objective.strip(), criteria)
