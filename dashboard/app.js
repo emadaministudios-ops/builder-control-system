@@ -27,14 +27,25 @@ async function refresh({quiet=false}={}){
  if(state.refreshing)return;
  if(state.view==="build"){
   clearNotice();
-  if(typeof state.refreshBuildStatus==="function"){
+  const data=await api("/v1/execution-jobs");
+  const jobs=(data.jobs||[]).filter(item=>item.job_type==="build_request");
+  const select=$("build-history");
+  const preferred=state.currentJobId||select.value||jobs[0]?.job_id||"";
+  select.innerHTML='<option value="">Select a previous build…</option>'+jobs.map(item=>{
+   const objective=item.metadata?.objective||item.job_id;
+   return '<option value="'+esc(item.job_id)+'">'+esc(short(objective,72))+' · '+esc(item.state||"unknown")+' · '+esc(date(item.updated_at||item.created_at))+'</option>';
+  }).join("");
+  if(preferred&&jobs.some(item=>item.job_id===preferred))select.value=preferred;
+  if(state.currentJobId&&typeof state.refreshBuildStatus==="function"){
    await state.refreshBuildStatus();
-   if(!quiet)notice("Build status refreshed.");
-  }else{
-   await api("/health");
-   $("connection-label").textContent="API connected";
-   if(!quiet)notice("Connection checked. No active build is currently selected.");
+   if(!quiet)notice("Selected build status refreshed.");
+  }else if(select.value){
+   await pollBuild(select.value);
+   if(!quiet)notice("Build history refreshed.");
+  }else if(!quiet){
+   notice("No saved build jobs have been recorded yet.");
   }
+  $("connection-label").textContent="API connected";
   return;
  }
  state.refreshing=true;
@@ -157,12 +168,16 @@ $("build-form").addEventListener("submit",async e=>{
  finally{btn.disabled=false;btn.textContent="↗";}
 });
 $("objective").addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key==="Enter")$("build-form").requestSubmit();});
+$("build-history").addEventListener("change",()=>{
+ const jobId=$("build-history").value;
+ if(jobId)pollBuild(jobId).catch(err=>notice(err.message,true));
+});
 document.addEventListener("click",async e=>{
  const b=e.target.closest("button");if(!b)return;
  try{
   if(b.dataset.openFile||b.dataset.downloadFile){const projectId=b.dataset.openFile||b.dataset.downloadFile,path=b.dataset.filePath;const openTab=b.dataset.openFile?window.open("about:blank","_blank"):null;const url=state.base.replace(/\/$/,"")+"/v1/projects/"+encodeURIComponent(projectId)+"/files/"+path.split("/").map(encodeURIComponent).join("/");const response=await fetch(url,{headers:{"Authorization":"Bearer "+state.token}});if(!response.ok){if(openTab)openTab.close();throw new Error("File could not be opened ("+response.status+").");}const blob=await response.blob(),objectUrl=URL.createObjectURL(blob);if(openTab)openTab.location.href=objectUrl;else{const a=document.createElement("a");a.href=objectUrl;a.download=path.split("/").pop();document.body.appendChild(a);a.click();a.remove();}setTimeout(()=>URL.revokeObjectURL(objectUrl),60000);}
   if(b.dataset.approval){const reason=prompt("Optional reason for this decision:")||"";await api("/v1/approvals/"+encodeURIComponent(b.dataset.approval)+"/decision",{method:"POST",body:JSON.stringify({approved:b.dataset.decision==="true",reason})});notice("Approval decision recorded.");await refresh();}
-  if(b.dataset.qa){const profile=prompt("Enter the server-configured QA profile ID:");if(!profile)return;const result=await api("/v1/integrations/"+encodeURIComponent(b.dataset.qa)+"/qa",{method:"POST",body:JSON.stringify({profile_id:profile})});notice("QA queued: "+result.job.job_id);await refresh();}
+  if(b.dataset.qa){b.disabled=true;try{const result=await api("/v1/integrations/"+encodeURIComponent(b.dataset.qa)+"/qa",{method:"POST",body:JSON.stringify({})});notice("QA queued. BCS selected the trusted profile automatically: "+result.job.job_id);await refresh();}finally{b.disabled=false;}}
   if(b.dataset.promote){const result=await api("/v1/integrations/"+encodeURIComponent(b.dataset.promote)+"/promotion-requests",{method:"POST"});notice("Promotion approval request created: "+result.approval.request_id);await refresh();}
   if(b.dataset.executePromotion){if(!confirm("Execute this already-approved fast-forward to development? main will not be changed."))return;await api("/v1/integration-promotions/"+encodeURIComponent(b.dataset.executePromotion)+"/execute",{method:"POST"});notice("Development promotion completed.");await refresh();}
   const downloadId=b.dataset.downloadIntegration||b.dataset.downloadProject;
