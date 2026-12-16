@@ -93,6 +93,31 @@ class TokenAuthenticatorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 TokenAuthenticator.from_environment()
 
+    def test_environment_merges_remote_token_hashes_without_replacing_existing_sets(self):
+        local_token = "local-owner-token"
+        remote_token = "railway-dashboard-owner-token"
+        local = [{
+            "token_sha256": hashlib.sha256(local_token.encode()).hexdigest(),
+            "actor_id": "local-owner",
+            "actor_type": "human",
+            "scopes": ["tasks:read"],
+        }]
+        remote = [{
+            "token_sha256": hashlib.sha256(remote_token.encode()).hexdigest(),
+            "actor_id": "remote-owner",
+            "actor_type": "human",
+            "scopes": ["tasks:read", "tasks:create", "tasks:execute", "approvals:read",
+                       "approvals:decide", "integrations:read", "integrations:promote",
+                       "qa:execute"],
+        }]
+        with patch.dict(os.environ, {
+            "BCS_API_TOKEN_HASHES": json.dumps(local),
+            "BCS_API_TOKEN_HASHES_REMOTE": json.dumps(remote),
+        }, clear=False):
+            loaded = TokenAuthenticator.from_environment()
+        self.assertEqual(loaded.authenticate(f"Bearer {local_token}").actor_id, "local-owner")
+        self.assertEqual(loaded.authenticate(f"Bearer {remote_token}").actor_id, "remote-owner")
+
     def test_invalid_environment_configuration_is_rejected(self):
         with patch.dict(os.environ, {"BCS_API_TOKEN_HASHES": "not-json"}):
             with self.assertRaises(ValueError):
