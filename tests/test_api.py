@@ -22,7 +22,7 @@ from bcs.approvals import ActorType
 from bcs.orchestrator import WorkerResult, WorkerResultStatus
 from bcs.auth import Principal, TokenAuthenticator
 from bcs.policy import ToolRequest, OperatingMode
-from bcs.providers import ProviderResponse
+from bcs.providers import ProviderError, ProviderResponse
 from bcs.workspace import Workspace
 from bcs.runtime import create_runtime
 
@@ -67,6 +67,17 @@ class BCSAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
 
+    def test_provider_health_diagnostics_require_authentication(self):
+        denied = self.client.get("/v1/providers/health")
+        self.assertEqual(denied.status_code, 401)
+        response = self.client.get(
+            "/v1/providers/health",
+            headers={"Authorization": f"Bearer {self.human_token}"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["assistant"], "BCS")
+        self.assertIsInstance(response.json()["providers"], list)
+
     def test_human_can_ask_general_question_without_build_planning(self):
         self.runtime.providers.complete = lambda messages, **kwargs: ProviderResponse(
             "fake", "fake-model", "It is currently 10:30 PM in South Africa."
@@ -78,7 +89,25 @@ class BCSAPITests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertIn("10:30 PM", response.json()["reply"])
-        self.assertEqual(response.json()["provider"], "fake")
+        self.assertEqual(response.json()["assistant"], "BCS")
+        self.assertEqual(response.json()["provider"], "BCS")
+        self.assertEqual(response.json()["model"], "BCS")
+
+    def test_chat_provider_failures_stay_out_of_user_facing_identity(self):
+        def fail_provider(*args, **kwargs):
+            raise ProviderError("cloud: HTTP 401 | groq: HTTP 429")
+
+        self.runtime.providers.complete = fail_provider
+        response = self.client.post(
+            "/v1/chat",
+            headers={"Authorization": f"Bearer {self.human_token}"},
+            json={"message": "Please help."},
+        )
+        self.assertEqual(response.status_code, 503)
+        detail = response.json()["detail"]
+        self.assertIn("BCS", detail)
+        self.assertNotIn("cloud", detail)
+        self.assertNotIn("groq", detail)
 
     def test_generated_projects_are_listed_and_downloadable(self):
         with tempfile.TemporaryDirectory() as folder:
