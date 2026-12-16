@@ -154,6 +154,7 @@ class TaskPlannerTests(unittest.TestCase):
         self.assertEqual(len(providers.calls), 2)
         self.assertIn("previous_response", providers.calls[1][0][1]["content"])
         self.assertTrue(providers.calls[1][1]["json_mode"])
+        self.assertEqual(providers.calls[1][1]["exclude_provider_ids"], ("fake",))
 
     def test_uses_bounded_builder_and_qa_fallback_after_two_invalid_plans(self):
         providers = FakeProviders(['{"tasks": []}', '{"tasks": []}'])
