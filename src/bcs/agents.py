@@ -321,6 +321,7 @@ class ModelWorker:
                 "integration-engineer", "builder",
             } else "general"
         )
+        excluded_provider_ids = []
         try:
             for response_attempt in range(2):
                 response = self.providers.complete(
@@ -330,6 +331,7 @@ class ModelWorker:
                     max_tokens=self.max_tokens,
                     json_mode=True,
                     capability=capability,
+                    exclude_provider_ids=tuple(excluded_provider_ids),
                 )
                 try:
                     proposal = self._parse_response(response.content)
@@ -338,6 +340,11 @@ class ModelWorker:
                     raise
                 except ValueError as exc:
                     last_error = exc
+                    # A syntactically invalid or schema-invalid answer is a
+                    # provider failure for this structured task. Preserve the
+                    # original objective and retry through a different provider.
+                    if response.provider_id and response.provider_id not in excluded_provider_ids:
+                        excluded_provider_ids.append(response.provider_id)
                     if response_attempt == 0:
                         messages.extend([
                             {"role": "assistant", "content": response.content[:12000]},
