@@ -49,7 +49,7 @@ class TokenAuthenticator:
     def from_environment(cls, variable: str = "BCS_API_TOKEN_HASHES") -> "TokenAuthenticator":
         """Load primary and additive token sets without overwriting existing principals."""
         mapped = {}
-        for env_name in (variable, variable + "_EXTRA"):
+        for env_name in (variable, variable + "_EXTRA", variable + "_REMOTE"):
             raw = os.environ.get(env_name, "")
             if not raw.strip():
                 continue
