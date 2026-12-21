@@ -114,6 +114,15 @@ class _PostgresConnection:
         except psycopg.Error as exc:
             raise sqlite3.OperationalError("PostgreSQL storage operation failed.") from exc
 
+    def executemany(self, statement: str, parameter_sets):
+        """Execute a parameterized statement for each row using psycopg."""
+        sql = _placeholders(statement.strip())
+        try:
+            return self.raw.executemany(sql, parameter_sets)
+        except psycopg.IntegrityError as exc:
+            raise sqlite3.IntegrityError("PostgreSQL constraint violation.") from exc
+        except psycopg.Error as exc:
+            raise sqlite3.OperationalError("PostgreSQL storage operation failed.") from exc
     def commit(self):
         try:
             self.raw.execute("COMMIT")
