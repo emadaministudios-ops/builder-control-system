@@ -37,6 +37,7 @@ from .providers import ProviderError
 from .policy import OperatingMode
 from .orchestrator import WorkerResult, WorkerResultStatus
 from .qa import QAReportBuilder
+from .object_storage import R2ArtifactStore
 
 
 logger = logging.getLogger("bcs.api")
@@ -376,6 +377,7 @@ def create_app(
     authenticator: TokenAuthenticator | None = None,
     git_manager=None,
     execution_job_service: ExecutionJobService | None = None,
+    artifact_store: R2ArtifactStore | None = None,
 ) -> FastAPI:
     """Create the BCS API with injected or environment-configured services."""
     owns_runtime = runtime is None
@@ -836,6 +838,14 @@ def create_app(
     app.state.bcs_registered_workers = registered_workers
     app.state.bcs_execution_jobs = active_job_service
     try:
+        active_artifact_store = (
+            artifact_store if artifact_store is not None
+            else R2ArtifactStore.from_environment()
+        )
+    except RuntimeError as exc:
+        raise RuntimeError("BCS Cloudflare R2 configuration is invalid.") from exc
+    app.state.bcs_artifact_store = active_artifact_store
+    try:
         app.state.bcs_qa_profiles = _qa_profiles_from_environment()
     except RuntimeError as exc:
         raise RuntimeError("BCS QA profile configuration is invalid.") from exc
@@ -880,6 +890,7 @@ def create_app(
         return {
             "status": "ok",
             "service": "bcs-api",
+            "artifact_storage": "r2_ready" if app.state.bcs_artifact_store is not None else "not_configured",
             "database_backend": getattr(active_runtime.store, "backend_name", "unknown"),
             "project_workspaces": "ready" if active_git_manager is not None else "disabled",
             "registered_workers": len(registered_workers),
@@ -1354,8 +1365,6 @@ def create_app(
     def download_integration(integration_id: str, principal: Principal = Depends(require_principal)):
         require_scope(principal, "tasks:read")
         manager = app.state.bcs_git_manager
-        if manager is None:
-            raise HTTPException(status_code=503, detail="Persistent project workspaces are not configured.")
         integration = next(
             (item for item in active_runtime.integration_history()
              if item["integration_id"] == integration_id),
@@ -1365,6 +1374,23 @@ def create_app(
             raise HTTPException(status_code=404, detail="Integration not found.")
         if integration.get("status") != "awaiting_qa":
             raise HTTPException(status_code=409, detail="Integration is not available for download.")
+        artifact_store = app.state.bcs_artifact_store
+        safe_key = re.sub(r"[^a-zA-Z0-9_-]+", "-", integration_id)[:80] or "integration"
+        object_key = f"integrations/{safe_key}/{integration['commit_sha']}.zip"
+        if artifact_store is not None:
+            try:
+                stored_archive = artifact_store.get_bytes(key=object_key)
+            except Exception as exc:
+                logger.exception("Cloud artifact retrieval failed for integration %s", integration_id)
+                raise HTTPException(status_code=503, detail="Cloud artifact storage is unavailable.") from exc
+            if stored_archive is not None:
+                return StreamingResponse(
+                    iter([stored_archive]),
+                    media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{safe_key}.zip"'},
+                )
+        if manager is None:
+            raise HTTPException(status_code=503, detail="Persistent project workspaces are not configured and no cloud archive exists.")
         try:
             checkout = Path(integration["path"]).resolve(strict=True)
             trusted_root = manager.worktree_root.resolve(strict=True)
@@ -1411,9 +1437,27 @@ def create_app(
         except OSError as exc:
             raise HTTPException(status_code=500, detail="Integration archive could not be created.") from exc
         archive.seek(0)
+        archive_bytes = archive.getvalue()
+        if artifact_store is not None:
+            try:
+                artifact_store.put_bytes(
+                    key=object_key,
+                    content=archive_bytes,
+                    content_type="application/zip",
+                    metadata={
+                        "integration-id": integration_id[:512],
+                        "commit-sha": integration["commit_sha"][:512],
+                    },
+                )
+            except Exception as exc:
+                logger.exception("Cloud artifact upload failed for integration %s", integration_id)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Cloud artifact storage is unavailable; the QA archive was not served.",
+                ) from exc
         safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "-", integration_id)[:80] or "integration"
         return StreamingResponse(
-            iter([archive.getvalue()]),
+            iter([archive_bytes]),
             media_type="application/zip",
             headers={"Content-Disposition": f'attachment; filename="{safe_name}.zip"'},
         )
