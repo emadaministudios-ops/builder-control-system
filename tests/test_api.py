@@ -68,6 +68,7 @@ class BCSAPITests(unittest.TestCase):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
+        self.assertEqual(response.json()["artifact_storage"], "not_configured")
 
     def test_provider_health_diagnostics_require_authentication(self):
         denied = self.client.get("/v1/providers/health")
@@ -501,11 +502,24 @@ class BCSAPITests(unittest.TestCase):
                 "status": "awaiting_qa",
                 "commit_sha": "b" * 40,
             }
+            class FakeArtifactStore:
+                def __init__(self):
+                    self.uploads = []
+
+                def put_bytes(self, **kwargs):
+                    self.uploads.append(kwargs)
+                    return kwargs["key"]
+
+                def get_bytes(self, **kwargs):
+                    return None
+
+            artifact_store = FakeArtifactStore()
             with patch.object(self.runtime, "integration_history", return_value=[integration]):
                 app = create_app(
                     runtime=self.runtime,
                     authenticator=self.client.app.state.bcs_authenticator,
                     git_manager=manager,
+                    artifact_store=artifact_store,
                 )
                 with TestClient(app) as client:
                     response = client.get(
@@ -513,9 +527,39 @@ class BCSAPITests(unittest.TestCase):
                         headers={"Authorization": f"Bearer {self.human_token}"},
                     )
             self.assertEqual(response.status_code, 200)
+            self.assertEqual(len(artifact_store.uploads), 1)
+            self.assertEqual(
+                artifact_store.uploads[0]["key"],
+                "integrations/integration-test/" + ("b" * 40) + ".zip",
+            )
             with zipfile.ZipFile(BytesIO(response.content)) as archive:
                 self.assertIn("README.md", archive.namelist())
                 self.assertNotIn(".env", archive.namelist())
+
+    def test_integration_download_recovers_from_r2_without_local_worktree(self):
+        class StoredArtifact:
+            def get_bytes(self, **kwargs):
+                return b"durable-zip"
+
+        integration = {
+            "integration_id": "integration-restored",
+            "status": "awaiting_qa",
+            "commit_sha": "d" * 40,
+        }
+        with patch.object(self.runtime, "integration_history", return_value=[integration]):
+            app = create_app(
+                runtime=self.runtime,
+                authenticator=self.client.app.state.bcs_authenticator,
+                git_manager=None,
+                artifact_store=StoredArtifact(),
+            )
+            with TestClient(app) as client:
+                response = client.get(
+                    "/v1/integrations/integration-restored/download",
+                    headers={"Authorization": f"Bearer {self.human_token}"},
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"durable-zip")
 
     def test_promotion_api_requires_human_and_trusted_server_git_manager(self):
         worker = self.client.post(
