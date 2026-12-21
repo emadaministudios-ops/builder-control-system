@@ -118,7 +118,8 @@ class _PostgresConnection:
         """Execute a parameterized statement for each row using psycopg."""
         sql = _placeholders(statement.strip())
         try:
-            return self.raw.executemany(sql, parameter_sets)
+            with self.raw.cursor() as cursor:
+                return cursor.executemany(sql, parameter_sets)
         except psycopg.IntegrityError as exc:
             raise sqlite3.IntegrityError("PostgreSQL constraint violation.") from exc
         except psycopg.Error as exc:
