@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -120,7 +123,39 @@ def run_check(docker: str, image: str, workspace: Path, argv, timeout_seconds: i
                 "blocked": True, "reason": "Docker executable could not be started on the QA agent."}
 
 
-def process_job(base, token, job, docker, image, allowed_executables, timeout_seconds):
+def _persist_artifact(artifact_root: Path, job: dict, archive: Path, workspace: Path) -> Path:
+    integration_id = job.get("integration_id")
+    commit_sha = job.get("commit_sha")
+    if not isinstance(integration_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", integration_id):
+        raise RuntimeError("Remote QA job has an invalid integration identifier.")
+    if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
+        raise RuntimeError("Remote QA job has an invalid commit identifier.")
+    destination = artifact_root / integration_id / commit_sha
+    destination.mkdir(parents=True, exist_ok=True)
+    archive_target = destination / "project.zip"
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if archive_target.exists():
+        if hashlib.sha256(archive_target.read_bytes()).hexdigest() != digest:
+            raise RuntimeError("A different project archive already exists for this integration commit.")
+    else:
+        shutil.copy2(archive, archive_target)
+    workspace_target = destination / "workspace"
+    if not workspace_target.exists():
+        shutil.copytree(workspace, workspace_target)
+    metadata = {
+        "integration_id": integration_id,
+        "commit_sha": commit_sha,
+        "job_id": job.get("job_id"),
+        "archive_sha256": digest,
+        "saved_at": utc_now(),
+    }
+    metadata_path = destination / "artifact.json"
+    if not metadata_path.exists():
+        metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    return destination
+
+
+def process_job(base, token, job, docker, image, allowed_executables, timeout_seconds, artifact_root=None):
     started = utc_now()
     checks = []
     with tempfile.TemporaryDirectory(prefix="bcs-remote-qa-") as folder:
@@ -130,6 +165,10 @@ def process_job(base, token, job, docker, image, allowed_executables, timeout_se
         try:
             _download(base, token, job["download_url"], archive)
             safe_extract_archive(archive, workspace)
+            durable_artifact = (
+                _persist_artifact(artifact_root, job, archive, workspace)
+                if artifact_root is not None else None
+            )
         except (RuntimeError, zipfile.BadZipFile, OSError) as exc:
             for check in job["checks"]:
                 checks.append({"check_id": check["check_id"], "exit_code": None,
@@ -148,8 +187,14 @@ def process_job(base, token, job, docker, image, allowed_executables, timeout_se
                 checks.append({"check_id": check["check_id"], **result})
     payload = {"attempt": job["attempt"], "commit_sha": job["commit_sha"],
                "started_at": started, "finished_at": utc_now(), "checks": checks}
-    return _request(base, token, f"/v1/qa-agent/jobs/{job['job_id']}/result",
-                    method="POST", body=payload)
+    result = _request(base, token, f"/v1/qa-agent/jobs/{job['job_id']}/result",
+                      method="POST", body=payload)
+    if 'durable_artifact' in locals() and durable_artifact is not None:
+        (durable_artifact / ("qa-result-" + str(job["job_id"]) + ".json")).write_text(
+            json.dumps({"submitted_at": utc_now(), "result": result}, indent=2),
+            encoding="utf-8",
+        )
+    return result
 
 
 def main(argv=None):
@@ -170,6 +215,10 @@ def main(argv=None):
     ).split(",") if item.strip()}
     timeout_seconds = max(15, min(600, int(os.environ.get("BCS_REMOTE_QA_CHECK_TIMEOUT_SECONDS", "300"))))
     poll_seconds = max(2, min(60, int(os.environ.get("BCS_REMOTE_QA_POLL_SECONDS", "10"))))
+    artifact_root = Path(os.environ.get(
+        "BCS_REMOTE_QA_ARTIFACT_ROOT",
+        "E:/Documents/BCS-Generated-Projects/remote-artifacts",
+    )).expanduser()
     try:
         docker_check = subprocess.run([docker, "info", "--format", "{{.ServerVersion}}"],
                                       capture_output=True, text=True, timeout=15, check=False)
@@ -186,7 +235,7 @@ def main(argv=None):
         job = response.get("job") if isinstance(response, dict) else None
         if job:
             try:
-                process_job(base, token, job, docker, image, allowed, timeout_seconds)
+                process_job(base, token, job, docker, image, allowed, timeout_seconds, artifact_root)
                 print(f"QA job {job['job_id']} finished.", flush=True)
             except RuntimeError as exc:
                 print(f"QA job {job.get('job_id', 'unknown')} could not finish: {exc}", flush=True)

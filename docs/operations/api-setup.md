@@ -61,6 +61,7 @@ Available scopes currently used by the API:
 - `integrations:read`
 - `integrations:promote` (human principals only)
 - `qa:execute` (human principals only)
+- `qa:agent` (dedicated worker principals only)
 
 ## 3. Start the development server
 
@@ -100,7 +101,7 @@ Promotion routes are disabled unless the API process is constructed with a trust
 
 A human requests promotion through the promotion-request route. The API creates a fingerprint-bound `release.deploy` approval request; an authorized human then decides it through the approvals decision route. Only after that approval may a human explicitly call the execute route. The executor rechecks QA, commit identity, branch ancestry and worktree cleanliness before a local fast-forward. It does not push to GitHub or deploy an application. `main` is never a target.
 
-The current API setup is a development integration contract, not a complete cloud deployment recipe. Production still needs a hosting entrypoint that constructs and injects the trusted manager, durable shared storage (PostgreSQL is the planned production adapter), persistent Git volumes, TLS, token rotation, rate limiting, backups and monitoring.
+The current API setup is a development integration contract, not a complete cloud deployment recipe. A PostgreSQL repository adapter is available through `BCS_DATABASE_URL` (see `docs/operations/postgres-storage.md`); SQLite remains the default local adapter. Production still needs durable project storage, TLS, token rotation, rate limiting, backups and monitoring. Render Free filesystems are ephemeral, so generated workspaces must be copied to durable storage before a restart.
 
 
 ### Model provider and worker startup
@@ -109,7 +110,7 @@ Configure at least one model endpoint before launching the API. For local Ollama
 
 Set `BCS_GIT_REPOSITORY_ROOT` to the trusted source checkout and `BCS_GIT_WORKTREE_ROOT` to a persistent directory outside that checkout. The source checkout must already contain the local `development` branch. The manager provisions a separate worktree per task workspace group. The app factory registers nine specialist roles when both the manager and a provider are available. The default worker mode is bounded autonomous file editing; set `BCS_WORKER_MODE=supervised` to require approvals for writes. Model workers cannot execute shell commands, run tests, deploy, or approve releases. QA/test execution remains a separate sandboxed workflow.
 
-The development API uses a durable SQLite-backed queue and a process-local runner. The job record survives browser disconnects and process restarts; queued jobs and expired leases can be reclaimed. Execution is at-least-once, not exactly-once: a crash after a worker changes files but before job completion is committed can cause a reclaimed job to revisit its task IDs. The orchestrator fails in-flight task records closed on restart, so inspect task/workspace state before retrying uncertain work. SQLite is suitable for this single-instance development adapter, not a multi-replica cloud queue; production needs shared PostgreSQL/Redis-backed leasing, distributed worker coordination, monitoring and explicit recovery tooling.
+The API uses a durable SQLite-backed queue by default, or the shared PostgreSQL queue when `BCS_DATABASE_URL` is configured. A process-local runner claims jobs using expiring leases; the PostgreSQL adapter uses row-level locking with `SKIP LOCKED`. In the Render configuration, the PC agent claims only `integration_qa` jobs, which the cloud runner explicitly excludes. Execution is at-least-once, not exactly-once: a crash after a worker changes files but before job completion is committed can cause a reclaimed job to revisit its task IDs. Inspect task/workspace state before retrying uncertain work. SQLite is suitable for single-instance local development; PostgreSQL is the shared cloud/worker persistence adapter.
 
 
 ## 7. Executable integration QA profiles

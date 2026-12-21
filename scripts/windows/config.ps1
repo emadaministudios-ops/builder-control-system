@@ -62,7 +62,9 @@ $env:BCS_API_TOKEN_HASHES = "[$principalJson]"
 
 $env:PATH = "C:\Program Files\Git\cmd;C:\Program Files\Git\bin;" + $env:PATH
 $env:PYTHONPATH = Join-Path $BcsRoot "src"
-$env:BCS_DATABASE_PATH = Join-Path $BcsGeneratedRoot "bcs.sqlite3"
+$BcsDatabaseUrl = [Environment]::GetEnvironmentVariable("BCS_DATABASE_URL", "User")
+if ($BcsDatabaseUrl) { $env:BCS_DATABASE_URL = $BcsDatabaseUrl }
+else { $env:BCS_DATABASE_PATH = Join-Path $BcsGeneratedRoot "bcs.sqlite3" }
 $env:BCS_GIT_REPOSITORY_ROOT = Join-Path $BcsGeneratedRoot "repository"
 $env:BCS_GIT_WORKTREE_ROOT = Join-Path $BcsGeneratedRoot "worktrees"
 # Use the existing user-scoped OpenAI credential; never store it in this file.
@@ -72,16 +74,12 @@ $env:BCS_CLOUD_MODEL = "gpt-6.2-sol"
 $env:BCS_CLOUD_BASE_URL = "https://api.openai.com/v1"
 $env:BCS_CLOUD_API_KEY_ENV = "OPENAI_API_KEY"
 $env:BCS_CLOUD_TIMEOUT_SECONDS = "20"
-$env:BCS_OLLAMA_MODEL = "qwen3.5:4b"
-$env:BCS_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
-$env:BCS_OLLAMA_TIMEOUT_SECONDS = "300"
-$env:BCS_OLLAMA_PLANNER_MODEL = "qwen3.5:0.8b"
-$env:BCS_OLLAMA_PLANNER_TIMEOUT_SECONDS = "180"
-# Leave planner provider selection adaptive; the router samples configured providers and then prefers the fastest healthy one.
+Remove-Item Env:BCS_OLLAMA_MODEL,Env:BCS_OLLAMA_BASE_URL,Env:BCS_OLLAMA_TIMEOUT_SECONDS,Env:BCS_OLLAMA_PLANNER_MODEL,Env:BCS_OLLAMA_PLANNER_TIMEOUT_SECONDS -ErrorAction SilentlyContinue
+# Cloud-only provider routing; local Ollama is intentionally not registered.
 $env:BCS_WORKER_MAX_TOKENS = "2048"
 $env:BCS_MAX_CONCURRENCY = "1"
 $env:BCS_DEFAULT_PROVIDER = "cloud"
-$env:BCS_BACKUP_PROVIDERS = '[{"provider_id":"groq","base_url":"https://api.groq.com/openai/v1","model":"openai/gpt-oss-120b","api_key_env":"GROQ_API_KEY","timeout_seconds":25}]'
+$env:BCS_BACKUP_PROVIDERS = "[]"
 $BcsGroqKeyFile = Join-Path $PSScriptRoot "groq.key.dpapi"
 if (Test-Path -LiteralPath $BcsGroqKeyFile) {
     Add-Type -AssemblyName System.Security
@@ -97,6 +95,7 @@ if (Test-Path -LiteralPath $BcsGroqKeyFile) {
     $BcsGroqPlainBytes = [Security.Cryptography.ProtectedData]::Unprotect($BcsGroqEncryptedBytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
     try {
         $env:GROQ_API_KEY = [Text.Encoding]::UTF8.GetString($BcsGroqPlainBytes)
+        $env:BCS_BACKUP_PROVIDERS = '[{"provider_id":"groq","base_url":"https://api.groq.com/openai/v1","model":"openai/gpt-oss-120b","api_key_env":"GROQ_API_KEY","timeout_seconds":25}]'
         $BcsGroqMigratedBytes = [Security.Cryptography.ProtectedData]::Protect($BcsGroqPlainBytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
         [IO.File]::WriteAllText($BcsGroqKeyFile, [Convert]::ToBase64String($BcsGroqMigratedBytes), [Text.Encoding]::ASCII)
         [Array]::Clear($BcsGroqMigratedBytes, 0, $BcsGroqMigratedBytes.Length)
