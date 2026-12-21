@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory=$true)][string]$ApiBaseUrl,
     [Parameter(Mandatory=$true)][string]$TokenFile,
     [string]$PythonExe = (Get-Command python -ErrorAction Stop).Source,
-    [string]$DockerImage = "bcs-qa-python:3.14"
+    [string]$DockerImage = "bcs-qa-python:3.14",
+    [string]$ArtifactRoot = "E:\Documents\BCS-Generated-Projects\remote-artifacts"
 )
 $ErrorActionPreference = "Stop"
 $launcher = Join-Path $PSScriptRoot "Start-BCSRemoteQAAgent.ps1"
@@ -17,7 +18,8 @@ $escapedApi = '"' + $ApiBaseUrl + '"'
 $escapedToken = '"' + (Resolve-Path -LiteralPath $TokenFile).Path + '"'
 $escapedPython = '"' + (Resolve-Path -LiteralPath $PythonExe).Path + '"'
 $escapedImage = '"' + $DockerImage + '"'
- $taskArgs = "-NoProfile -ExecutionPolicy Bypass -File $escapedLauncher -ApiBaseUrl $escapedApi -TokenFile $escapedToken -PythonExe $escapedPython -DockerImage $escapedImage"
+$escapedArtifactRoot = '"' + $ArtifactRoot + '"'
+$taskArgs = "-NoProfile -ExecutionPolicy Bypass -File $escapedLauncher -ApiBaseUrl $escapedApi -TokenFile $escapedToken -PythonExe $escapedPython -DockerImage $escapedImage -ArtifactRoot $escapedArtifactRoot"
 $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument $taskArgs
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited

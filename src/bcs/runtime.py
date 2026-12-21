@@ -1369,8 +1369,8 @@ def create_runtime(
 ) -> BCSRuntime:
     """Create a configured runtime, sharing one durable store across services.
 
-    BCS_DATABASE_PATH may override the default ./data/bcs.sqlite3 location.
-    Explicit arguments take precedence over environment configuration.
+    BCS_DATABASE_URL selects the PostgreSQL adapter; otherwise BCS_DATABASE_PATH
+    may override the default ./data/bcs.sqlite3 SQLite location.
     """
     if (
         isinstance(approval_ttl_seconds, bool)
@@ -1379,9 +1379,17 @@ def create_runtime(
     ):
         raise ValueError("approval_ttl_seconds must be a positive integer.")
 
-    configured_path = database_path or os.environ.get("BCS_DATABASE_PATH")
-    resolved_path = Path(configured_path or "./data/bcs.sqlite3")
-    store = SQLiteOrchestrationStore(resolved_path)
+    database_url = os.environ.get("BCS_DATABASE_URL", "").strip()
+    if database_url:
+        from .postgres_storage import PostgresOrchestrationStore
+        store = PostgresOrchestrationStore(
+            database_url,
+            schema=os.environ.get("BCS_POSTGRES_SCHEMA", "bcs"),
+        )
+    else:
+        configured_path = database_path or os.environ.get("BCS_DATABASE_PATH")
+        resolved_path = Path(configured_path or "./data/bcs.sqlite3")
+        store = SQLiteOrchestrationStore(resolved_path)
     try:
         configs = (
             provider_configs_from_environment()

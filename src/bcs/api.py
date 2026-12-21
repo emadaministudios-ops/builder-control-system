@@ -880,6 +880,7 @@ def create_app(
         return {
             "status": "ok",
             "service": "bcs-api",
+            "database_backend": getattr(active_runtime.store, "backend_name", "unknown"),
             "project_workspaces": "ready" if active_git_manager is not None else "disabled",
             "registered_workers": len(registered_workers),
             "model_provider_count": len(active_runtime.providers.provider_ids()),

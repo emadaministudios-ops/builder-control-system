@@ -30,6 +30,8 @@ class StorageError(RuntimeError):
 class SQLiteOrchestrationStore:
     """Thread-safe SQLite repository for task records and QA escalations."""
 
+    backend_name = "sqlite"
+
     def __init__(self, database: str | Path) -> None:
         self.database = str(database)
         if not self.database:
