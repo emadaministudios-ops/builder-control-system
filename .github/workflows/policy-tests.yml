@@ -3,6 +3,7 @@ name: Policy tests
 on:
   push:
     branches:
+      - main
       - development
     paths:
       - "src/bcs/**"
